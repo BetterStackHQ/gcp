@@ -2,8 +2,8 @@ terraform {
   required_providers {
     google = {
       source = "hashicorp/google"
-      # 6.36 added google_cloud_run_v2_worker_pool
-      version = ">= 6.36"
+      # 6.37 added google_cloud_run_v2_worker_pool
+      version = ">= 6.37"
     }
     time = {
       source  = "hashicorp/time"

@@ -91,7 +91,7 @@ gcloud logging sinks update betterstack-logs-sink-SOURCE_ID --project=PROJECT \
   --add-exclusion='name=exclude-betterstack-vector,filter=resource.type="cloud_run_worker_pool" AND resource.labels.worker_pool_name=~"^betterstack-logs-"'
 ```
 
-The module needs the `google` provider 6.36 or later.
+The module needs the `google` provider 6.37 or later.
 
 ## Prerequisites
 
