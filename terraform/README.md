@@ -59,6 +59,8 @@ so the whole integration applies in a single run. See [Connecting a GCP project 
 | `betterstack_sa_email` | Better Stack SA email for impersonation | No | `gcp-integration@better-stack.iam.gserviceaccount.com` |
 | `region` | GCP region of the Cloud Run worker pool that forwards logs | No | `europe-west1` |
 | `batch_count` | Log entries per batch | No | `100` |
+| `forwarder_project_id` | Project for the Pub/Sub topic and the log forwarder | No | `project_id` |
+| `create_forwarder` | Create a log forwarder for this source alone | No | `true` |
 
 ## Outputs
 
@@ -67,11 +69,52 @@ so the whole integration applies in a single run. See [Connecting a GCP project 
 | `project_id` | GCP project ID (configure in Better Stack) |
 | `project_number` | GCP project number (configure in Better Stack) |
 | `service_account_email` | Customer SA email impersonated by Better Stack |
-| `forwarder_name` | Cloud Run worker pool that forwards logs |
+| `forwarder_name` | Cloud Run worker pool that forwards logs (`null` when `create_forwarder` is `false`) |
+| `forward` | This source, for the `forwards` of a separate `forwarder` module (sensitive) |
 | `dataflow_job_id` | Deprecated, always `null` |
 | `log_sink_name` | Log sink name |
 | `log_sink_mode` | `organization` or `project` |
 | `wif_pool_name` | Full resource name of the WIF pool |
+
+## Many projects, one forwarder
+
+By default, each module call creates its own log forwarder. To forward the logs of many projects with one
+forwarder, put the topics and the forwarder in a central project, and create the forwarder once with the
+`forwarder` module:
+
+```hcl
+module "project_a" {
+  source               = "github.com/BetterStackHQ/gcp//terraform"
+  project_id           = "project-a"
+  forwarder_project_id = "central-project"
+  create_forwarder     = false
+  source_token         = var.source_token_a
+  ingesting_host       = var.ingesting_host_a
+}
+
+module "project_b" {
+  source               = "github.com/BetterStackHQ/gcp//terraform"
+  project_id           = "project-b"
+  forwarder_project_id = "central-project"
+  create_forwarder     = false
+  source_token         = var.source_token_b
+  ingesting_host       = var.ingesting_host_b
+}
+
+module "forwarder" {
+  source     = "github.com/BetterStackHQ/gcp//terraform/modules/forwarder"
+  project_id = "central-project"
+  region     = "europe-west1"
+  forwards   = merge(module.project_a.forward, module.project_b.forward)
+}
+```
+
+Each project keeps its log sink, which writes to a topic in the central project. One forwarder holds about 400 sources.
+The module creates fixed-name resources in its project (the integration service account and the WIF pool), so call it
+once per project.
+
+Changing `forwarder_project_id` of an existing source moves its topic and subscription. Logs still in the old
+subscription are lost, so let it empty first.
 
 ## Upgrading from Dataflow
 
