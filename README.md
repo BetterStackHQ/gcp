@@ -111,7 +111,7 @@ module "betterstack" {
 - **Workload Identity Federation** — cross-project authentication using short-lived tokens. No static keys.
 - **Log sink** — captures Cloud Logging entries and routes them to Pub/Sub. Supports org-level or project-level scope.
 - **Pub/Sub topic + subscription** — buffered log delivery between the sink and the forwarding pipeline.
-- **Log forwarder** — a [Vector](https://vector.dev) instance on a Cloud Run worker pool (1 vCPU, 512 MiB) that batches log entries from Pub/Sub and sends them to Better Stack. It acknowledges a message only after Better Stack accepts it. In our test, one instance forwarded 600,000 log entries of 1 KB in about 4 minutes, at under 20% CPU. That is at least 2.5 MB per second, or about 200 GB a day. Above that, logs wait in Pub/Sub and arrive later.
+- **Log forwarder** — a [Vector](https://vector.dev) instance on a Cloud Run worker pool (1 vCPU, 512 MiB) that batches log entries from Pub/Sub and sends them to Better Stack. It acknowledges a message only after Better Stack accepts it. Logs Better Stack refuses, for example after their source was deleted, stay in Pub/Sub and are sent again until they expire after 7 days. To stop that, remove the source with `--teardown`. In our test, one instance forwarded 600,000 log entries of 1 KB in about 4 minutes, at under 20% CPU. That is at least 2.5 MB per second, or about 200 GB a day. Above that, logs wait in Pub/Sub and arrive later.
 - **Secret** — the Vector config of all the forwarder's sources, which holds their tokens, in Secret Manager.
 
 ### Upgrading from Dataflow
