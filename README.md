@@ -40,20 +40,23 @@ The fastest way to deploy. Requires the [gcloud CLI](https://cloud.google.com/sd
   --project=my-project \
   --org-id=123456789 \
   --source-token=YOUR_SOURCE_TOKEN \
-  --ingesting-host=s4191.g1.betterstackdata.com
+  --ingesting-host=s4191.g1.betterstackdata.com \
+  --region=europe-west1
 
 # Project mode (single project only):
 ./setup.sh \
   --project=my-project \
   --source-token=YOUR_SOURCE_TOKEN \
-  --ingesting-host=s4191.g1.betterstackdata.com
+  --ingesting-host=s4191.g1.betterstackdata.com \
+  --region=europe-west1
 ```
+
+`--region` is required: the GCP region of the Cloud Run worker pool that forwards logs. Run the script without it to see the supported regions.
 
 #### Optional arguments
 
 | Argument | Default | Description |
 |----------|---------|-------------|
-| `--region` | `europe-west1` | GCP region for the Dataflow job |
 | `--batch-count` | `100` | Log entries per batch sent to Better Stack |
 
 #### Teardown
@@ -62,6 +65,7 @@ The fastest way to deploy. Requires the [gcloud CLI](https://cloud.google.com/sd
 ./setup.sh --teardown \
   --project=my-project \
   --ingesting-host=s4191.g1.betterstackdata.com \
+  --region=europe-west1 \
   --org-id=123456789
 ```
 
@@ -81,17 +85,22 @@ module "betterstack" {
 
 ### What Gets Created
 
-- **Service accounts** — `betterstack-integration` (metrics and log sink management, impersonated by Better Stack via WIF) and `betterstack-dataflow` (runs the log forwarding pipeline).
+- **Service accounts** — `betterstack-integration` (metrics and log sink management, impersonated by Better Stack via WIF) and `betterstack-vector` (runs the log forwarder, with access only to its subscription and its config secret).
 - **Workload Identity Federation** — cross-project authentication using short-lived tokens. No static keys.
 - **Log sink** — captures Cloud Logging entries and routes them to Pub/Sub. Supports org-level or project-level scope.
 - **Pub/Sub topic + subscription** — buffered log delivery between the sink and the forwarding pipeline.
-- **Dataflow job** — batches log entries from Pub/Sub and forwards them to Better Stack.
+- **Log forwarder** — a [Vector](https://vector.dev) instance on a Cloud Run worker pool (1 vCPU, 512 MiB) that batches log entries from Pub/Sub and sends them to Better Stack. It acknowledges a message only after Better Stack accepts it. In our test, one instance forwarded 600,000 log entries of 1 KB in about 4 minutes, at under 20% CPU. That is at least 2.5 MB per second, or about 200 GB a day. Above that, logs wait in Pub/Sub and arrive later.
+- **Secret** — the Vector config, which holds the source token, in Secret Manager.
+
+### Upgrading from Dataflow
+
+Earlier versions forwarded logs with a Dataflow job, which costs much more. Run the setup script again with the same arguments. It deploys the Vector forwarder and then drains the Dataflow job in the same region, so no logs are lost. The `betterstack-dataflow` service account stays until you run the teardown.
 
 ### Prerequisites
 
 The user running the setup needs:
 
-- **Project-level**: `roles/owner` or `roles/editor` on the GCP project
+- **Project-level**: `roles/owner` on the GCP project. `roles/editor` isn't enough: it can't change IAM policies.
 - **Org-level** (only if deploying with `--org-id`): `roles/resourcemanager.organizationAdmin` on the organization
 
 ### Log Filter Management

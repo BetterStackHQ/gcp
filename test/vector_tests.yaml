@@ -1,0 +1,84 @@
+# Vector unit tests for the parse transform, run by test/vector_test.sh against the generated config.
+tests:
+  - name: project log entry becomes a Better Stack event
+    inputs:
+      - insert_at: parse_s1
+        type: log
+        log_fields:
+          message: '{"timestamp":"2026-12-08T10:00:00.123Z","logName":"projects/excited-meercat-123456-a1/logs/dataflow.googleapis.com%2Fvm-monitor","severity":"INFO","textPayload":"hello"}'
+          timestamp: "2026-12-08T10:00:05Z"
+          attributes: { logging.googleapis.com/timestamp: "2026-12-08T10:00:00.123Z" }
+          message_id: "42"
+    outputs:
+      - extract_from: parse_s1
+        conditions:
+          - type: vrl
+            source: |
+              assert_eq!(.dt, "2026-12-08T10:00:00.123Z")
+              assert_eq!(.logName, "projects/excited-meercat-123456-a1/logs/dataflow.googleapis.com%2Fvm-monitor")
+              assert_eq!(.logProject, "excited-meercat-123456-a1")
+              assert_eq!(.logType, "dataflow.googleapis.com/vm-monitor")
+              assert_eq!(.severity, "INFO")
+              assert_eq!(.textPayload, "hello")
+              assert!(!exists(.timestamp))
+              assert!(!exists(.message))
+              assert!(!exists(.attributes))
+              assert!(!exists(.message_id))
+
+  - name: organization log entry takes the organization ID as logProject
+    inputs:
+      - insert_at: parse_s1
+        type: log
+        log_fields:
+          message: '{"timestamp":"2026-12-08T10:00:00Z","logName":"organizations/123456789/logs/cloudaudit.googleapis.com%2Factivity"}'
+    outputs:
+      - extract_from: parse_s1
+        conditions:
+          - type: vrl
+            source: |
+              assert_eq!(.logProject, "123456789")
+              assert_eq!(.logType, "cloudaudit.googleapis.com/activity")
+
+  - name: message that is not JSON is forwarded as it is
+    inputs:
+      - insert_at: parse_s1
+        type: log
+        log_fields:
+          message: "plain text"
+          timestamp: "2026-12-08T10:00:05Z"
+    outputs:
+      - extract_from: parse_s1
+        conditions:
+          - type: vrl
+            source: |
+              assert_eq!(.message, "plain text")
+              assert_eq!(.dt, "2026-12-08T10:00:05Z")
+              assert!(!exists(.logProject))
+
+  - name: JSON that is not an object is forwarded as it is
+    inputs:
+      - insert_at: parse_s1
+        type: log
+        log_fields:
+          message: '[1,2]'
+    outputs:
+      - extract_from: parse_s1
+        conditions:
+          - type: vrl
+            source: |
+              assert_eq!(.message, "[1,2]")
+
+  - name: logName without a logs segment is kept without logProject
+    inputs:
+      - insert_at: parse_s1
+        type: log
+        log_fields:
+          message: '{"logName":"weird"}'
+    outputs:
+      - extract_from: parse_s1
+        conditions:
+          - type: vrl
+            source: |
+              assert_eq!(.logName, "weird")
+              assert!(!exists(.logProject))
+              assert!(!exists(.logType))

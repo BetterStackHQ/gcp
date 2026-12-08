@@ -27,13 +27,15 @@ variable "betterstack_sa_email" {
 }
 
 variable "region" {
-  type    = string
-  default = "europe-west1"
+  type        = string
+  default     = "europe-west1"
+  description = "Region of the Cloud Run worker pool that forwards logs"
 }
 
 variable "batch_count" {
-  type    = number
-  default = 100
+  type        = number
+  default     = 100
+  description = "Log entries per request to Better Stack"
 }
 
 variable "log_filter" {

@@ -10,7 +10,9 @@ Sets up metrics access and log forwarding for your GCP project or organization.
   (no static keys)
 - **Log sink** that captures logs and routes them to Pub/Sub
 - **Pub/Sub topic + pull subscription** for log delivery
-- **Dataflow job** that batches and forwards logs to Better Stack
+- **Log forwarder**: a [Vector](https://vector.dev) instance on a Cloud Run
+  worker pool that batches logs and forwards them to Better Stack, with its
+  config (which holds the source token) in Secret Manager
 
 Two modes:
 - **Org mode** (`org_id` set): org-level IAM roles + org-level log sink covering
@@ -55,7 +57,7 @@ so the whole integration applies in a single run. See [Connecting a GCP project 
 | `source_token` | Better Stack source token | Yes | — |
 | `ingesting_host` | Better Stack ingestion host | Yes | — |
 | `betterstack_sa_email` | Better Stack SA email for impersonation | No | `gcp-integration@better-stack.iam.gserviceaccount.com` |
-| `region` | GCP region for Dataflow | No | `europe-west1` |
+| `region` | GCP region of the Cloud Run worker pool that forwards logs | No | `europe-west1` |
 | `batch_count` | Log entries per batch | No | `100` |
 
 ## Outputs
@@ -65,16 +67,37 @@ so the whole integration applies in a single run. See [Connecting a GCP project 
 | `project_id` | GCP project ID (configure in Better Stack) |
 | `project_number` | GCP project number (configure in Better Stack) |
 | `service_account_email` | Customer SA email impersonated by Better Stack |
-| `dataflow_job_id` | Dataflow job ID |
+| `forwarder_name` | Cloud Run worker pool that forwards logs |
+| `dataflow_job_id` | Deprecated, always `null` |
 | `log_sink_name` | Log sink name |
 | `log_sink_mode` | `organization` or `project` |
 | `wif_pool_name` | Full resource name of the WIF pool |
+
+## Upgrading from Dataflow
+
+Earlier versions forwarded logs with a Dataflow job. On the next `terraform apply`,
+Terraform creates the Vector worker pool and cancels the Dataflow job. A cancel
+can drop the few seconds of logs the job holds. To lose none, drain the job first:
+
+```bash
+gcloud dataflow jobs drain JOB_ID --region=REGION --project=PROJECT
+```
+
+Terraform does not change the exclusions of an existing log sink, because they are
+managed remotely. Add the exclusion that keeps the forwarder's own logs out of the sink:
+
+```bash
+gcloud logging sinks update betterstack-logs-sink-SOURCE_ID --project=PROJECT \
+  --add-exclusion='name=exclude-betterstack-vector,filter=resource.type="cloud_run_worker_pool" AND resource.labels.worker_pool_name=~"^betterstack-logs-"'
+```
+
+The module needs the `google` provider 6.36 or later.
 
 ## Prerequisites
 
 The user running `terraform apply` needs:
 
-- **Project-level**: `roles/owner` or `roles/editor` on the project
+- **Project-level**: `roles/owner` on the project. `roles/editor` isn't enough: it can't change IAM policies.
 - **Org-level** (only if `org_id` is set): `roles/resourcemanager.organizationAdmin`
 
 ## Teardown
