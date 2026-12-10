@@ -3,9 +3,14 @@ output "service_account_email" {
   value       = google_service_account.betterstack.email
 }
 
+output "forwarder_name" {
+  description = "Cloud Run worker pool that forwards logs to Better Stack"
+  value       = google_cloud_run_v2_worker_pool.vector.name
+}
+
 output "dataflow_job_id" {
-  description = "Dataflow job ID"
-  value       = google_dataflow_flex_template_job.logs.job_id
+  description = "Deprecated: logs are forwarded by the Vector worker pool (forwarder_name). Always null."
+  value       = null
 }
 
 output "log_sink_name" {

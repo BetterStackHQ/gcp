@@ -13,13 +13,17 @@ set -euo pipefail
 # --- Defaults ---
 REGION=""
 BATCH_COUNT="100"
+VECTOR_IMAGE="timberio/vector:0.63.0-debian"
+# Worker pools can't mount secrets as files, so the config arrives in $BETTERSTACK_VECTOR_CONFIG and is written out first.
+# shellcheck disable=SC2016
+VECTOR_START='printf "%s" "$BETTERSTACK_VECTOR_CONFIG" > /tmp/vector.json && exec vector --config /tmp/vector.json'
 BETTERSTACK_SA="gcp-integration@better-stack.iam.gserviceaccount.com"
 ORG_ID=""
 TEARDOWN=false
 SKIP_LOG_FORWARDING=false
 
-# --- Supported Dataflow regions ---
-DATAFLOW_REGIONS=(
+# --- Supported regions (Cloud Run) ---
+REGIONS=(
   asia-east1 asia-east2 asia-northeast1 asia-northeast2 asia-northeast3
   asia-south1 asia-south2 asia-southeast1 asia-southeast2
   australia-southeast1 australia-southeast2
@@ -44,23 +48,76 @@ Usage:
 
 Required:
   --project=<id>             GCP project ID
-  --region=<region>          Dataflow region (run without to see supported values)
+  --region=<region>          Region for the log forwarder (run without to see supported values)
   --source-token=<token>     Better Stack source token
   --ingesting-host=<host>    Better Stack ingesting host
 
 Optional:
   --org-id=<id>              Configure at organization level (covers all current and future projects)
   --betterstack-sa=<email>   Better Stack service account (default: ${BETTERSTACK_SA})
-  --batch-count=<n>          Dataflow batch size (default: ${BATCH_COUNT})
-  --skip-log-forwarding      Skip Pub/Sub, log sink, and Dataflow setup (metrics access only)
+  --batch-count=<n>          Log entries per request to Better Stack (default: ${BATCH_COUNT})
+  --skip-log-forwarding      Skip Pub/Sub, log sink, and log forwarder setup (metrics access only)
   --teardown                 Remove all integration resources for the project (and org sink, if --org-id given)
   --help, -h                 Show this help and exit
 EOF
 }
 
+# Prints the Vector config (JSON) that forwards each Pub/Sub subscription to its Better Stack source.
+# Args: one "source_id|project|subscription|ingesting_host|source_token" per forward. Uses $BATCH_COUNT.
+# terraform/modules/vector-config builds the same config; test/vector_test.sh fails if the two differ.
+vector_config() {
+  BATCH_COUNT="$BATCH_COUNT" python3 - "$@" <<'PY'
+import json, os, sys
+
+PARSE_VRL = r"""parsed, err = parse_json(string!(.message))
+if err == null && is_object(parsed) {
+  . = object!(parsed)
+}
+if exists(.timestamp) {
+  .dt = del(.timestamp)
+}
+if is_string(.logName) {
+  name, err = parse_regex(string!(.logName), r'^[^/]+/(?P<project>[^/]+)/logs/(?P<type>.+)$')
+  if err == null {
+    .logProject = name.project
+    .logType = decode_percent(string!(name.type))
+  }
+}
+"""
+
+config = {"sources": {}, "transforms": {}, "sinks": {}}
+for spec in sys.argv[1:]:
+    sid, project, subscription, host, token = spec.split("|")
+    config["sources"][f"pubsub_{sid}"] = {"type": "gcp_pubsub", "project": project, "subscription": subscription}
+    config["transforms"][f"parse_{sid}"] = {"type": "remap", "inputs": [f"pubsub_{sid}"], "source": PARSE_VRL}
+    config["sinks"][f"betterstack_{sid}"] = {
+        "type": "http",
+        "inputs": [f"parse_{sid}"],
+        "method": "post",
+        "uri": f"https://{host}",
+        "encoding": {"codec": "json"},
+        "compression": "gzip",
+        "auth": {"strategy": "bearer", "token": token},
+        "batch": {"max_events": int(os.environ["BATCH_COUNT"])},
+        "acknowledgements": {"enabled": True},
+    }
+print(json.dumps(config))
+PY
+}
+
+# Runs an IAM binding command, retrying for up to a minute: a new service account takes a few seconds to
+# be accepted in IAM policies. Only the last attempt prints its error.
+bind_with_retry() {
+  for _ in 1 2 3 4 5 6; do
+    "$@" > /dev/null 2>&1 && return 0
+    sleep 10
+  done
+  "$@" > /dev/null
+}
+
 print_regions() {
-  echo "Supported Dataflow regions:"
-  for r in "${DATAFLOW_REGIONS[@]}"; do
+  echo "Supported regions:"
+  for r in "${REGIONS[@]}"; do
     echo "  $r"
   done
 }
@@ -105,7 +162,11 @@ SINK_NAME="${SOURCE_ID:+betterstack-logs-sink-${SOURCE_ID}}"
 TOPIC_NAME="${SOURCE_ID:+betterstack-logs-${SOURCE_ID}}"
 TOPIC_DEADLETTER="${SOURCE_ID:+betterstack-logs-deadletter-${SOURCE_ID}}"
 SUB_NAME="${SOURCE_ID:+betterstack-logs-pull-${SOURCE_ID}}"
-DATAFLOW_PREFIX="${SOURCE_ID:+betterstack-logs-${SOURCE_ID}}"
+FORWARDER_NAME="${SOURCE_ID:+betterstack-logs-${SOURCE_ID}}"
+CONFIG_SECRET="${SOURCE_ID:+betterstack-logs-vector-${SOURCE_ID}}"
+VECTOR_SA_EMAIL="betterstack-vector@${PROJECT:-unknown}.iam.gserviceaccount.com"
+# Before Vector, a Dataflow job forwarded the logs. Setup drains it and teardown removes it.
+LEGACY_DATAFLOW_SA_EMAIL="betterstack-dataflow@${PROJECT:-unknown}.iam.gserviceaccount.com"
 
 ROLES=(
   roles/monitoring.viewer
@@ -142,14 +203,29 @@ if [ "$TEARDOWN" = true ]; then
   echo ""
   [ "$REPLY" = "y" ] || { echo "Aborted."; exit 0; }
 
-  DATAFLOW_SA_EMAIL="betterstack-dataflow@${PROJECT}.iam.gserviceaccount.com"
-  DATAFLOW_ROLES=(roles/dataflow.worker roles/storage.objectAdmin roles/pubsub.subscriber roles/pubsub.viewer)
+  LEGACY_DATAFLOW_ROLES=(roles/dataflow.worker roles/storage.objectAdmin roles/pubsub.subscriber roles/pubsub.viewer)
   ERRORS=0
 
   echo ""
-  echo "Cancelling Dataflow job..."
+  echo "Deleting log forwarder..."
+  if gcloud run worker-pools describe "$FORWARDER_NAME" --region="$REGION" --project="$PROJECT" > /dev/null 2>&1; then
+    if ! gcloud run worker-pools delete "$FORWARDER_NAME" --region="$REGION" --project="$PROJECT" --quiet 2>&1; then
+      echo "  WARNING: Failed to delete Cloud Run worker pool $FORWARDER_NAME"
+      ERRORS=$((ERRORS + 1))
+    fi
+  else
+    echo "  No worker pool $FORWARDER_NAME found in $REGION"
+  fi
+  if gcloud secrets describe "$CONFIG_SECRET" --project="$PROJECT" > /dev/null 2>&1; then
+    if ! gcloud secrets delete "$CONFIG_SECRET" --project="$PROJECT" --quiet 2>&1; then
+      echo "  WARNING: Failed to delete secret $CONFIG_SECRET"
+      ERRORS=$((ERRORS + 1))
+    fi
+  fi
+
+  echo "Cancelling legacy Dataflow job..."
   JOB_IDS=$(gcloud dataflow jobs list --region="$REGION" --project="$PROJECT" \
-    --filter="name~^${DATAFLOW_PREFIX} AND NOT state:(JOB_STATE_CANCELLED OR JOB_STATE_DONE OR JOB_STATE_FAILED OR JOB_STATE_DRAINED)" \
+    --filter="name~^${FORWARDER_NAME}- AND NOT state:(JOB_STATE_CANCELLED OR JOB_STATE_DONE OR JOB_STATE_FAILED OR JOB_STATE_DRAINED)" \
     --format='value(JOB_ID)' 2>/dev/null || true)
   if [ -n "$JOB_IDS" ]; then
     while IFS= read -r JOB_ID; do
@@ -211,9 +287,9 @@ if [ "$TEARDOWN" = true ]; then
         --role="$role" --quiet > /dev/null 2>&1 || true
     done
   fi
-  for role in "${DATAFLOW_ROLES[@]}"; do
+  for role in "${LEGACY_DATAFLOW_ROLES[@]}"; do
     gcloud projects remove-iam-policy-binding "$PROJECT" \
-      --member="serviceAccount:${DATAFLOW_SA_EMAIL}" \
+      --member="serviceAccount:${LEGACY_DATAFLOW_SA_EMAIL}" \
       --role="$role" --quiet > /dev/null 2>&1 || true
   done
   echo "  IAM bindings removed."
@@ -223,10 +299,14 @@ if [ "$TEARDOWN" = true ]; then
     echo "  WARNING: Failed to delete service account $SA_EMAIL"
     ERRORS=$((ERRORS + 1))
   fi
-  if ! gcloud iam service-accounts delete "$DATAFLOW_SA_EMAIL" --project="$PROJECT" --quiet 2>&1; then
-    echo "  WARNING: Failed to delete service account $DATAFLOW_SA_EMAIL"
-    ERRORS=$((ERRORS + 1))
-  fi
+  for sa in "$VECTOR_SA_EMAIL" "$LEGACY_DATAFLOW_SA_EMAIL"; do
+    if gcloud iam service-accounts describe "$sa" --project="$PROJECT" > /dev/null 2>&1; then
+      if ! gcloud iam service-accounts delete "$sa" --project="$PROJECT" --quiet 2>&1; then
+        echo "  WARNING: Failed to delete service account $sa"
+        ERRORS=$((ERRORS + 1))
+      fi
+    fi
+  done
 
   echo ""
   if [ "$ERRORS" -gt 0 ]; then
@@ -285,7 +365,11 @@ if [ "$SKIP_LOG_FORWARDING" = false ]; then
     pubsub.topics.create
     pubsub.subscriptions.create
     logging.sinks.create
-    dataflow.jobs.create
+    pubsub.subscriptions.setIamPolicy
+    run.workerpools.create
+    secretmanager.secrets.create
+    secretmanager.secrets.setIamPolicy
+    iam.serviceAccounts.actAs
   )
 fi
 
@@ -317,7 +401,7 @@ if [ ${#PROJECT_MISSING[@]} -gt 0 ]; then
     echo "  - $perm"
   done
   echo ""
-  echo "You likely need roles/owner or roles/editor on the project."
+  echo "You likely need roles/owner on the project. roles/editor cannot change IAM policies."
   exit 1
 fi
 
@@ -362,9 +446,9 @@ echo ""
 # --- Step 1: Enable APIs ---
 echo "Step 1: Enabling APIs..."
 
-APIS=(serviceusage logging monitoring compute cloudasset iamcredentials)
+APIS=(serviceusage iam logging monitoring compute cloudasset iamcredentials)
 if [ "$SKIP_LOG_FORWARDING" = false ]; then
-  APIS+=(dataflow pubsub)
+  APIS+=(pubsub run secretmanager)
 fi
 for api in "${APIS[@]}"; do
   gcloud services enable "${api}.googleapis.com" --project="$PROJECT" --quiet
@@ -381,40 +465,27 @@ gcloud iam service-accounts create betterstack-integration \
   --project="$PROJECT" \
   --display-name="Better Stack Integration" 2>/dev/null || true
 
-DATAFLOW_SA_EMAIL="betterstack-dataflow@${PROJECT}.iam.gserviceaccount.com"
 if [ "$SKIP_LOG_FORWARDING" = false ]; then
-  # Dataflow worker SA (least-privilege for running the pipeline)
-  gcloud iam service-accounts create betterstack-dataflow \
+  # Log forwarder SA: gets access only to its subscription and its config secret (Step 6)
+  gcloud iam service-accounts create betterstack-vector \
     --project="$PROJECT" \
-    --display-name="Better Stack Dataflow Worker" 2>/dev/null || true
+    --display-name="Better Stack Vector log forwarder" 2>/dev/null || true
 
-  DATAFLOW_ROLES=(
-    roles/dataflow.worker
-    roles/storage.objectAdmin
-    roles/pubsub.subscriber
-    roles/pubsub.viewer
-  )
-  for role in "${DATAFLOW_ROLES[@]}"; do
-    gcloud projects add-iam-policy-binding "$PROJECT" \
-      --member="serviceAccount:${DATAFLOW_SA_EMAIL}" \
-      --role="$role" --condition=None --quiet > /dev/null 2>&1
-  done
-
-  echo "  Dataflow worker SA: $DATAFLOW_SA_EMAIL"
+  echo "  Log forwarder SA: $VECTOR_SA_EMAIL"
 fi
 
 if [ "$MODE" = "org" ]; then
   for role in "${ROLES[@]}"; do
-    gcloud organizations add-iam-policy-binding "$ORG_ID" \
+    bind_with_retry gcloud organizations add-iam-policy-binding "$ORG_ID" \
       --member="serviceAccount:${SA_EMAIL}" \
-      --role="$role" --condition=None --quiet > /dev/null 2>&1
+      --role="$role" --condition=None --quiet
   done
   echo "  Org-level roles granted."
 else
   for role in "${ROLES[@]}"; do
-    gcloud projects add-iam-policy-binding "$PROJECT" \
+    bind_with_retry gcloud projects add-iam-policy-binding "$PROJECT" \
       --member="serviceAccount:${SA_EMAIL}" \
-      --role="$role" --condition=None --quiet > /dev/null 2>&1
+      --role="$role" --condition=None --quiet
   done
   echo "  Project-level roles granted."
 fi
@@ -509,7 +580,17 @@ if [ "$SKIP_LOG_FORWARDING" = false ]; then
 
     echo "  Sink: $SINK_NAME (project-level)"
   fi
-  echo "  Exclusion: betterstack-logs-* dataflow job logs"
+  # Keeps the forwarder's own logs out of the sink. Added separately so sinks made before Vector get it too.
+  FORWARDER_EXCLUSION_FILTER='resource.type="cloud_run_worker_pool" AND resource.labels.worker_pool_name=~"^betterstack-logs-"'
+  if [ "$MODE" = "org" ]; then
+    SINK_SCOPE=(--organization="$ORG_ID")
+  else
+    SINK_SCOPE=(--project="$PROJECT")
+  fi
+  gcloud logging sinks update "$SINK_NAME" "${SINK_SCOPE[@]}" \
+    --add-exclusion="name=exclude-betterstack-vector,filter=${FORWARDER_EXCLUSION_FILTER}" \
+    --quiet > /dev/null 2>&1 || true
+  echo "  Exclusion: logs of the betterstack-logs-* forwarders"
 
   # The logging service account may take a moment to propagate after sink creation
   for i in 1 2 3 4 5; do
@@ -525,29 +606,49 @@ if [ "$SKIP_LOG_FORWARDING" = false ]; then
   echo "  Writer: $WRITER"
   echo ""
 
-  # --- Step 6: Launch Dataflow job ---
-  echo "Step 6: Launching Dataflow job..."
+  # --- Step 6: Log forwarder ---
+  echo "Step 6: Deploying the log forwarder (Vector on Cloud Run)..."
 
-  # Check if a matching job is already running
-  EXISTING_JOB=$(gcloud dataflow jobs list --region="$REGION" --project="$PROJECT" \
-    --filter="name~^${DATAFLOW_PREFIX} AND state=Running" --format='value(JOB_ID)' 2>/dev/null || true)
+  bind_with_retry gcloud pubsub subscriptions add-iam-policy-binding "$SUB_NAME" \
+    --member="serviceAccount:${VECTOR_SA_EMAIL}" --role=roles/pubsub.subscriber \
+    --project="$PROJECT" --quiet
 
-  if [ -n "$EXISTING_JOB" ]; then
-    echo "  Dataflow job already running: $EXISTING_JOB (skipping)"
-  else
-    gcloud dataflow flex-template run "${DATAFLOW_PREFIX}-$(date +%Y%m%d-%H%M%S)" \
-      --template-file-gcs-location="gs://betterstack/pubsub-to-betterstack.json" \
-      --region="$REGION" --project="$PROJECT" \
-      --service-account-email="$DATAFLOW_SA_EMAIL" \
-      --parameters="input_subscription=projects/${PROJECT}/subscriptions/${SUB_NAME}" \
-      --parameters="better_stack_source_token=${SOURCE_TOKEN}" \
-      --parameters="better_stack_ingesting_host=${INGESTING_HOST}" \
-      --parameters="batch_size=${BATCH_COUNT}"
+  # The config holds the source token, so it goes to Secret Manager, not to an environment variable.
+  # Stored in $REGION only: orgs with a resource location policy refuse automatic replication.
+  if ! gcloud secrets describe "$CONFIG_SECRET" --project="$PROJECT" > /dev/null 2>&1; then
+    gcloud secrets create "$CONFIG_SECRET" --project="$PROJECT" \
+      --replication-policy=user-managed --locations="$REGION" --quiet > /dev/null
   fi
+  vector_config "${SOURCE_ID}|${PROJECT}|${SUB_NAME}|${INGESTING_HOST}|${SOURCE_TOKEN}" |
+    gcloud secrets versions add "$CONFIG_SECRET" --project="$PROJECT" --data-file=- > /dev/null
+  bind_with_retry gcloud secrets add-iam-policy-binding "$CONFIG_SECRET" \
+    --member="serviceAccount:${VECTOR_SA_EMAIL}" --role=roles/secretmanager.secretAccessor \
+    --project="$PROJECT" --quiet
+
+  gcloud run worker-pools deploy "$FORWARDER_NAME" \
+    --image="$VECTOR_IMAGE" \
+    --region="$REGION" --project="$PROJECT" \
+    --service-account="$VECTOR_SA_EMAIL" \
+    --instances=1 --cpu=1 --memory=512Mi \
+    --set-secrets="BETTERSTACK_VECTOR_CONFIG=${CONFIG_SECRET}:latest" \
+    --command=sh \
+    --args="-c,${VECTOR_START}" \
+    --quiet
+
+  echo "  Worker pool: $FORWARDER_NAME ($REGION)"
+
+  # Drain, not cancel: Dataflow then sends what it already took from the subscription.
+  LEGACY_JOBS=$(gcloud dataflow jobs list --region="$REGION" --project="$PROJECT" \
+    --status=active --filter="name~^${FORWARDER_NAME}-" --format='value(JOB_ID)' 2>/dev/null || true)
+  for JOB_ID in $LEGACY_JOBS; do
+    echo "  Draining legacy Dataflow job $JOB_ID..."
+    gcloud dataflow jobs drain "$JOB_ID" --region="$REGION" --project="$PROJECT" > /dev/null ||
+      echo "  WARNING: Failed to drain Dataflow job $JOB_ID. Drain it in the Google Cloud console."
+  done
 
   echo ""
 else
-  echo "Skipping log forwarding (--skip-log-forwarding): no Pub/Sub, log sink, or Dataflow job."
+  echo "Skipping log forwarding (--skip-log-forwarding): no Pub/Sub, log sink, or log forwarder."
   echo ""
 fi
 
@@ -565,7 +666,7 @@ if [ "$SKIP_LOG_FORWARDING" = false ]; then
   else
     echo "  Log sink:         $SINK_NAME (project-level)"
   fi
-  echo "  Dataflow job:     running in $REGION"
+  echo "  Log forwarder:    $FORWARDER_NAME (Cloud Run worker pool in $REGION)"
 else
   echo "  Log forwarding:   skipped (--skip-log-forwarding)"
 fi
