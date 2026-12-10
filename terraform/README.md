@@ -25,7 +25,7 @@ Two modes:
 ```hcl
 # Org mode (all projects):
 module "betterstack" {
-  source        = "github.com/BetterStackHQ/gcp//terraform"
+  source        = "github.com/BetterStackHQ/gcp//terraform?ref=v2.0.0"
   project_id    = "my-project"
   org_id        = "123456789"
   source_token  = "<source-token>"
@@ -34,12 +34,15 @@ module "betterstack" {
 
 # Project mode (single project only):
 module "betterstack" {
-  source        = "github.com/BetterStackHQ/gcp//terraform"
+  source        = "github.com/BetterStackHQ/gcp//terraform?ref=v2.0.0"
   project_id    = "my-project"
   source_token  = "<source-token>"
   ingesting_host = "<ingesting-host>"
 }
 ```
+
+Pin the module to a release with `?ref=`, so a new release changes nothing until you choose it. `v1.0.0` is the
+last release that forwards logs with Dataflow.
 
 ## Connecting the source with Terraform
 
@@ -59,6 +62,8 @@ so the whole integration applies in a single run. See [Connecting a GCP project 
 | `betterstack_sa_email` | Better Stack SA email for impersonation | No | `gcp-integration@better-stack.iam.gserviceaccount.com` |
 | `region` | GCP region of the Cloud Run worker pool that forwards logs | No | `europe-west1` |
 | `batch_count` | Log entries per batch | No | `100` |
+| `forwarder_project_id` | Project for the Pub/Sub topic and the log forwarder | No | `project_id` |
+| `create_forwarder` | Create a log forwarder for this source alone | No | `true` |
 
 ## Outputs
 
@@ -67,11 +72,52 @@ so the whole integration applies in a single run. See [Connecting a GCP project 
 | `project_id` | GCP project ID (configure in Better Stack) |
 | `project_number` | GCP project number (configure in Better Stack) |
 | `service_account_email` | Customer SA email impersonated by Better Stack |
-| `forwarder_name` | Cloud Run worker pool that forwards logs |
+| `forwarder_name` | Cloud Run worker pool that forwards logs (`null` when `create_forwarder` is `false`) |
+| `forward` | This source, for the `forwards` of a separate `forwarder` module (sensitive) |
 | `dataflow_job_id` | Deprecated, always `null` |
 | `log_sink_name` | Log sink name |
 | `log_sink_mode` | `organization` or `project` |
 | `wif_pool_name` | Full resource name of the WIF pool |
+
+## Many projects, one forwarder
+
+By default, each module call creates its own log forwarder. To forward the logs of many projects with one
+forwarder, put the topics and the forwarder in a central project, and create the forwarder once with the
+`forwarder` module:
+
+```hcl
+module "project_a" {
+  source               = "github.com/BetterStackHQ/gcp//terraform?ref=v2.0.0"
+  project_id           = "project-a"
+  forwarder_project_id = "central-project"
+  create_forwarder     = false
+  source_token         = var.source_token_a
+  ingesting_host       = var.ingesting_host_a
+}
+
+module "project_b" {
+  source               = "github.com/BetterStackHQ/gcp//terraform?ref=v2.0.0"
+  project_id           = "project-b"
+  forwarder_project_id = "central-project"
+  create_forwarder     = false
+  source_token         = var.source_token_b
+  ingesting_host       = var.ingesting_host_b
+}
+
+module "forwarder" {
+  source     = "github.com/BetterStackHQ/gcp//terraform/modules/forwarder?ref=v2.0.0"
+  project_id = "central-project"
+  region     = "europe-west1"
+  forwards   = merge(module.project_a.forward, module.project_b.forward)
+}
+```
+
+Each project keeps its log sink, which writes to a topic in the central project. One forwarder holds about 400 sources.
+The module creates fixed-name resources in its project (the integration service account and the WIF pool), so call it
+once per project.
+
+Changing `forwarder_project_id` of an existing source moves its topic and subscription. Logs still in the old
+subscription are lost, so let it empty first.
 
 ## Upgrading from Dataflow
 
@@ -91,14 +137,14 @@ gcloud logging sinks update betterstack-logs-sink-SOURCE_ID --project=PROJECT \
   --add-exclusion='name=exclude-betterstack-vector,filter=resource.type="cloud_run_worker_pool" AND resource.labels.worker_pool_name=~"^betterstack-logs-"'
 ```
 
-The module needs the `google` provider 6.36 or later.
+The module needs the `google` provider 6.37 or later.
 
 ## Prerequisites
 
 The user running `terraform apply` needs:
 
 - **Project-level**: `roles/owner` on the project. `roles/editor` isn't enough: it can't change IAM policies.
-- **Org-level** (only if `org_id` is set): `roles/resourcemanager.organizationAdmin`
+- **Org-level** (only if `org_id` is set): `roles/resourcemanager.organizationAdmin` and `roles/logging.configWriter`. Organization Administrator alone can't create the org-level log sink.
 
 ## Teardown
 

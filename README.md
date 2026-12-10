@@ -57,7 +57,29 @@ The fastest way to deploy. Requires the [gcloud CLI](https://cloud.google.com/sd
 
 | Argument | Default | Description |
 |----------|---------|-------------|
+| `--forwarder-project` | `--project` | Project for the Pub/Sub topic and the log forwarder. See [Many projects, one forwarder](#many-projects-one-forwarder). |
 | `--batch-count` | `100` | Log entries per batch sent to Better Stack |
+
+#### Many projects, one forwarder
+
+Each forwarder project runs one log forwarder, which serves every source set up with it. Running the script for another source in the same project adds that source to the forwarder.
+
+To forward the logs of many projects with one forwarder, pick a central project and pass it to every run:
+
+```bash
+./setup.sh --project=project-a --forwarder-project=central-project \
+  --source-token=TOKEN_A --ingesting-host=HOST_A --region=europe-west1
+./setup.sh --project=project-b --forwarder-project=central-project \
+  --source-token=TOKEN_B --ingesting-host=HOST_B --region=europe-west1
+```
+
+Each project keeps its log sink, which writes to a topic in the central project. One forwarder holds about 400 sources. Run the script for one source at a time per forwarder project: two runs at the same time can overwrite each other's change to the forwarder.
+
+The forwarder runs in one region. A later run with another `--region` stops and names the forwarder's region.
+
+A source set up with Dataflow joins a central forwarder without a gap: run the script with `--forwarder-project`, and the forwarder reads the source's existing subscription where it is.
+
+To move a source from one forwarder to another, remove it with `--teardown` first. The script stops with the exact command if you try to move it directly. Logs written between the two runs are not forwarded.
 
 #### Teardown
 
@@ -69,13 +91,15 @@ The fastest way to deploy. Requires the [gcloud CLI](https://cloud.google.com/sd
   --org-id=123456789
 ```
 
+Teardown removes one source. Pass the same `--forwarder-project` as the setup, if you used one. The forwarder keeps running for its other sources, and goes with the last one. The integration service account, its roles and the WIF pool stay while other Better Stack sinks use them.
+
 ### Terraform
 
 See the [Terraform module README](terraform/README.md) for full usage and variable reference.
 
 ```hcl
 module "betterstack" {
-  source         = "github.com/BetterStackHQ/gcp//terraform"
+  source         = "github.com/BetterStackHQ/gcp//terraform?ref=v2.0.0"
   project_id     = "my-project"
   org_id         = "123456789"
   source_token   = var.source_token
@@ -83,25 +107,31 @@ module "betterstack" {
 }
 ```
 
+Pin the module to a release with `?ref=`, so a new release changes nothing until you choose it. `v1.0.0` is the last release that forwards logs with Dataflow.
+
 ### What Gets Created
 
-- **Service accounts** — `betterstack-integration` (metrics and log sink management, impersonated by Better Stack via WIF) and `betterstack-vector` (runs the log forwarder, with access only to its subscription and its config secret).
+- **Service accounts** — `betterstack-integration` (metrics and log sink management, impersonated by Better Stack via WIF) and `betterstack-vector` (runs the log forwarder, with access only to its subscriptions and its config secret).
 - **Workload Identity Federation** — cross-project authentication using short-lived tokens. No static keys.
 - **Log sink** — captures Cloud Logging entries and routes them to Pub/Sub. Supports org-level or project-level scope.
 - **Pub/Sub topic + subscription** — buffered log delivery between the sink and the forwarding pipeline.
-- **Log forwarder** — a [Vector](https://vector.dev) instance on a Cloud Run worker pool (1 vCPU, 512 MiB) that batches log entries from Pub/Sub and sends them to Better Stack. It acknowledges a message only after Better Stack accepts it. In our test, one instance forwarded 600,000 log entries of 1 KB in about 4 minutes, at under 20% CPU. That is at least 2.5 MB per second, or about 200 GB a day. Above that, logs wait in Pub/Sub and arrive later.
-- **Secret** — the Vector config, which holds the source token, in Secret Manager.
+- **Log forwarder** — a [Vector](https://vector.dev) instance on a Cloud Run worker pool (1 vCPU, 512 MiB) that batches log entries from Pub/Sub and sends them to Better Stack. It acknowledges a message only after Better Stack accepts it. Logs Better Stack refuses, for example after their source was deleted, stay in Pub/Sub and are sent again until they expire after 7 days. To stop that, remove the source with `--teardown`. In our test, one instance forwarded 600,000 log entries of 1 KB in about 4 minutes, at under 20% CPU. That is at least 2.5 MB per second, or about 200 GB a day. Above that, logs wait in Pub/Sub and arrive later.
+- **Secret** — the Vector config of all the forwarder's sources, which holds their tokens, in Secret Manager.
 
 ### Upgrading from Dataflow
 
-Earlier versions forwarded logs with a Dataflow job, which costs much more. Run the setup script again with the same arguments. It deploys the Vector forwarder and then drains the Dataflow job in the same region, so no logs are lost. The `betterstack-dataflow` service account stays until you run the teardown.
+Earlier versions forwarded logs with a Dataflow job, which costs much more. Run the setup script again with the same arguments, or add `--forwarder-project` to use a central forwarder. It deploys the Vector forwarder, which reads the existing subscription, and then drains the Dataflow job, in whichever region it runs. No logs are lost. The `betterstack-dataflow` service account stays until you run the teardown.
+
+### Alerting on a stopped forwarder
+
+If the forwarder stops, logs wait in Pub/Sub, and Better Stack can't tell. To find out, add a Cloud Monitoring alert on `pubsub.googleapis.com/subscription/oldest_unacked_message_age` for the `betterstack-logs-pull-*` subscriptions, for example when it's over 10 minutes. Logs that wait longer than 7 days expire.
 
 ### Prerequisites
 
 The user running the setup needs:
 
 - **Project-level**: `roles/owner` on the GCP project. `roles/editor` isn't enough: it can't change IAM policies.
-- **Org-level** (only if deploying with `--org-id`): `roles/resourcemanager.organizationAdmin` on the organization
+- **Org-level** (only if deploying with `--org-id`): `roles/resourcemanager.organizationAdmin` and `roles/logging.configWriter` on the organization. Organization Administrator alone can't create the org-level log sink.
 
 ### Log Filter Management
 

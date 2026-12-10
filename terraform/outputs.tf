@@ -4,8 +4,14 @@ output "service_account_email" {
 }
 
 output "forwarder_name" {
-  description = "Cloud Run worker pool that forwards logs to Better Stack"
-  value       = google_cloud_run_v2_worker_pool.vector.name
+  description = "Cloud Run worker pool that forwards logs to Better Stack (null when create_forwarder is false)"
+  value       = var.create_forwarder ? module.forwarder[0].name : null
+}
+
+output "forward" {
+  description = "This source for the forwards of a separate forwarder module: merge the forward outputs of all sources"
+  sensitive   = true
+  value       = local.forward
 }
 
 output "dataflow_job_id" {

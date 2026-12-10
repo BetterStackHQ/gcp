@@ -43,3 +43,15 @@ variable "log_filter" {
   default     = ""
   description = "Initial inclusion filter for the log sink (Logging query language). Empty = all logs. Managed remotely via API after setup."
 }
+
+variable "forwarder_project_id" {
+  type        = string
+  default     = null
+  description = "Project for the Pub/Sub topic and the log forwarder. Defaults to project_id. Use one central project to forward the logs of many projects with one forwarder."
+}
+
+variable "create_forwarder" {
+  type        = bool
+  default     = true
+  description = "Create a log forwarder for this source alone. Set to false when a separate forwarder module serves it (pass this module's forward output to it)."
+}

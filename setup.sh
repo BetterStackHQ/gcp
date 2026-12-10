@@ -8,17 +8,25 @@ set -euo pipefail
 # Org mode (--org-id provided): org-level IAM roles + org-level log sink (all projects)
 # Project mode (no --org-id):   project-level IAM roles + project-level log sink
 #
+# Logs go through a Pub/Sub topic to one log forwarder (Vector on a Cloud Run worker pool) per forwarder project,
+# which serves every source set up with it. --forwarder-project puts the topic and the forwarder in a central project.
+#
 # Run with --help for usage information.
 
 # --- Defaults ---
 REGION=""
 BATCH_COUNT="100"
 VECTOR_IMAGE="timberio/vector:0.63.0-debian"
-# Worker pools can't mount secrets as files, so the config arrives in $BETTERSTACK_VECTOR_CONFIG and is written out first.
+# Worker pools can't mount secrets as files, so the config arrives gzipped and base64-encoded in
+# $BETTERSTACK_VECTOR_CONFIG and is written out first. Compressed, the config of hundreds of sources fits the
+# 32 KB limit of an environment variable.
 # shellcheck disable=SC2016
-VECTOR_START='printf "%s" "$BETTERSTACK_VECTOR_CONFIG" > /tmp/vector.json && exec vector --config /tmp/vector.json'
+VECTOR_START='printf "%s" "$BETTERSTACK_VECTOR_CONFIG" | base64 -d | gunzip > /tmp/vector.json && exec vector --config /tmp/vector.json'
+FORWARDER_NAME="betterstack-logs-forwarder"
+CONFIG_SECRET="betterstack-logs-forwarder-config"
 BETTERSTACK_SA="gcp-integration@better-stack.iam.gserviceaccount.com"
 ORG_ID=""
+FORWARDER_PROJECT=""
 TEARDOWN=false
 SKIP_LOG_FORWARDING=false
 
@@ -43,7 +51,7 @@ Better Stack GCP Integration Setup
 
 Usage:
   $(basename "$0") --project=<id> --region=<region> --source-token=<token> --ingesting-host=<host> [options]
-  $(basename "$0") --teardown --project=<id> --region=<region> --ingesting-host=<host> [--org-id=<id>]
+  $(basename "$0") --teardown --project=<id> --region=<region> --ingesting-host=<host> [--org-id=<id>] [--forwarder-project=<id>]
   $(basename "$0") --help
 
 Required:
@@ -54,20 +62,24 @@ Required:
 
 Optional:
   --org-id=<id>              Configure at organization level (covers all current and future projects)
+  --forwarder-project=<id>   Project for the Pub/Sub topic and the log forwarder (default: --project). Use one
+                             central project to forward the logs of many projects with a single forwarder.
   --betterstack-sa=<email>   Better Stack service account (default: ${BETTERSTACK_SA})
   --batch-count=<n>          Log entries per request to Better Stack (default: ${BATCH_COUNT})
   --skip-log-forwarding      Skip Pub/Sub, log sink, and log forwarder setup (metrics access only)
-  --teardown                 Remove all integration resources for the project (and org sink, if --org-id given)
+  --teardown                 Remove this source's resources. Resources other sources share stay until the last one goes.
   --help, -h                 Show this help and exit
 EOF
 }
 
-# Prints the Vector config (JSON) that forwards each Pub/Sub subscription to its Better Stack source.
-# Args: one "source_id|project|subscription|ingesting_host|source_token" per forward. Uses $BATCH_COUNT.
+# Prints the log forwarder's Vector config after applying changes to the current one. Both are JSON, gzipped and
+# base64-encoded. Prints nothing when no source is left.
+# Args: the current config (empty for none), then "add|source_id|project|subscription|ingesting_host|source_token"
+# or "remove|source_id" for each change. Uses $BATCH_COUNT.
 # terraform/modules/vector-config builds the same config; test/vector_test.sh fails if the two differ.
-vector_config() {
+forwarder_config() {
   BATCH_COUNT="$BATCH_COUNT" python3 - "$@" <<'PY'
-import json, os, sys
+import base64, gzip, json, os, sys
 
 PARSE_VRL = r"""parsed, err = parse_json(string!(.message))
 if err == null && is_object(parsed) {
@@ -84,10 +96,26 @@ if is_string(.logName) {
   }
 }
 """
+# Cloud Run allows 32 KB per environment variable.
+MAX_ENCODED_BYTES = 30000
 
-config = {"sources": {}, "transforms": {}, "sinks": {}}
-for spec in sys.argv[1:]:
-    sid, project, subscription, host, token = spec.split("|")
+current = sys.argv[1].strip()
+try:
+    config = json.loads(gzip.decompress(base64.b64decode(current))) if current else {}
+except (ValueError, OSError) as e:
+    sys.exit(f"Error: the current log forwarder config can't be read ({e}). Check the latest version of the "
+             "secret betterstack-logs-forwarder-config; nothing was changed.")
+for section in ("sources", "transforms", "sinks"):
+    config.setdefault(section, {})
+
+for change in sys.argv[2:]:
+    action, sid, *rest = change.split("|")
+    config["sources"].pop(f"pubsub_{sid}", None)
+    config["transforms"].pop(f"parse_{sid}", None)
+    config["sinks"].pop(f"betterstack_{sid}", None)
+    if action != "add":
+        continue
+    project, subscription, host, token = rest
     config["sources"][f"pubsub_{sid}"] = {"type": "gcp_pubsub", "project": project, "subscription": subscription}
     config["transforms"][f"parse_{sid}"] = {"type": "remap", "inputs": [f"pubsub_{sid}"], "source": PARSE_VRL}
     config["sinks"][f"betterstack_{sid}"] = {
@@ -101,7 +129,15 @@ for spec in sys.argv[1:]:
         "batch": {"max_events": int(os.environ["BATCH_COUNT"])},
         "acknowledgements": {"enabled": True},
     }
-print(json.dumps(config))
+
+sources = len(config["sources"])
+if sources == 0:
+    sys.exit(0)
+encoded = base64.b64encode(gzip.compress(json.dumps(config).encode())).decode()
+if len(encoded) > MAX_ENCODED_BYTES:
+    sys.exit(f"Error: the log forwarder config for {sources} sources is {len(encoded)} bytes encoded, "
+             f"over the limit of {MAX_ENCODED_BYTES}. Use another --forwarder-project for further sources.")
+print(encoded)
 PY
 }
 
@@ -113,6 +149,160 @@ bind_with_retry() {
     sleep 10
   done
   "$@" > /dev/null
+}
+
+# Prints the permissions from the list that the caller lacks on a resource ("projects/x" or "organizations/y").
+missing_permissions() {
+  local resource=$1 perms_json
+  shift
+  perms_json=$(printf '"%s",' "$@" | sed 's/,$//')
+  curl -s -X POST \
+    -H "Authorization: Bearer $TOKEN" \
+    -H "Content-Type: application/json" \
+    -d "{\"permissions\":[$perms_json]}" \
+    "https://cloudresourcemanager.googleapis.com/v1/${resource}:testIamPermissions" |
+    python3 -c 'import sys, json; granted = set(json.load(sys.stdin).get("permissions", [])); [print(p) for p in sys.argv[1:] if p not in granted]' "$@"
+}
+
+# Exits with the missing permissions listed, if any. Args: resource, hint, permissions.
+require_permissions() {
+  local resource=$1 hint=$2 missing
+  shift 2
+  missing=$(missing_permissions "$resource" "$@")
+  if [ -n "$missing" ]; then
+    echo ""
+    echo "Error: Missing permissions on '$resource':"
+    while IFS= read -r perm; do
+      echo "  - $perm"
+    done <<< "$missing"
+    echo ""
+    echo "$hint"
+    exit 1
+  fi
+}
+
+# The lookups below print nothing when what they look for doesn't exist, and fail on any other error: a failed
+# lookup taken for "nothing there" drops sources from the forwarder, or deletes what other sources still use.
+
+# Runs a gcloud command and prints its output, without the warnings gcloud prints on stderr. On failure, prints the
+# error and fails. Args: what the command reads, then the command.
+lookup() {
+  local what=$1 out err
+  shift
+  err=$(mktemp)
+  # No stdin: gcloud fails instead of asking, for example, whether to enable an API.
+  if out=$("$@" 2> "$err" < /dev/null); then
+    rm -f "$err"
+    printf '%s' "$out"
+    return 0
+  fi
+  echo "Error: can't read $what: $(cat "$err")" >&2
+  rm -f "$err"
+  return 1
+}
+
+# Prints the API's name if it is enabled in the project, or nothing. Args: project, API.
+enabled_api() {
+  lookup "the APIs of $1" gcloud services list --project="$1" --enabled --filter="config.name=$2" \
+    --format='value(config.name)'
+}
+
+# Prints the log forwarder's current config, or nothing if it has none yet.
+read_forwarder_config() {
+  local out
+  out=$(enabled_api "$FWD_PROJECT" secretmanager.googleapis.com) || return 1
+  [ -n "$out" ] || return 0
+  out=$(lookup "the secrets of $FWD_PROJECT" gcloud secrets list --project="$FWD_PROJECT" \
+    --filter="name~/${CONFIG_SECRET}\$" --format='value(name)') || return 1
+  [ -n "$out" ] || return 0
+  out=$(lookup "the versions of $CONFIG_SECRET" gcloud secrets versions list "$CONFIG_SECRET" --project="$FWD_PROJECT" \
+    --filter='state=ENABLED' --limit=1 --format='value(name)') || return 1
+  [ -n "$out" ] || return 0
+  lookup "$CONFIG_SECRET" gcloud secrets versions access latest --secret="$CONFIG_SECRET" --project="$FWD_PROJECT"
+}
+
+# Prints the project of the source's subscription in the forwarder config, or nothing. Args: the config.
+config_source_project() {
+  python3 -c 'import base64, gzip, json, sys
+config = json.loads(gzip.decompress(base64.b64decode(sys.argv[1]))) if sys.argv[1].strip() else {}
+print(config.get("sources", {}).get("pubsub_" + sys.argv[2], {}).get("project", ""))' "$1" "$SOURCE_ID"
+}
+
+# Prints the destination of the source's log sink, or nothing if there is no sink.
+sink_destination() {
+  lookup "the log sinks" gcloud logging sinks list "${SINK_SCOPE[@]}" --filter="name=$SINK_NAME" \
+    --format='value(destination)'
+}
+
+# Prints the project whose log forwarder reads the source's subscription, or nothing. The forwarder's service account
+# is the subscription's only Vector subscriber, so this tells which forwarder owns the source. Args: subscription project.
+subscription_reader() {
+  local out
+  out=$(enabled_api "$1" pubsub.googleapis.com) || return 1
+  [ -n "$out" ] || return 0
+  out=$(lookup "the Pub/Sub subscriptions of $1" gcloud pubsub subscriptions list --project="$1" \
+    --filter="name~/${SUB_NAME}\$" --format='value(name)') || return 1
+  [ -n "$out" ] || return 0
+  out=$(lookup "who reads $SUB_NAME in $1" gcloud pubsub subscriptions get-iam-policy "$SUB_NAME" --project="$1" \
+    --flatten='bindings[].members' --filter='bindings.role=roles/pubsub.subscriber' \
+    --format='value(bindings.members)') || return 1
+  sed -n 's/^serviceAccount:betterstack-vector@\([^.]*\)\.iam\.gserviceaccount\.com$/\1/p' <<< "$out" | head -n 1
+}
+
+# Prints "job_id region" for each active legacy Dataflow job of the source, in any region. If a region is down, its
+# jobs are missing: they keep running, and the next setup or teardown drains them.
+legacy_jobs() {
+  local out
+  out=$(enabled_api "$PROJECT" dataflow.googleapis.com) || return 1
+  [ -n "$out" ] || return 0
+  lookup "the Dataflow jobs of $PROJECT" gcloud dataflow jobs list --project="$PROJECT" --status=active \
+    --filter="name~^${LEGACY_JOB_PREFIX}" --format='value(id,location)'
+}
+
+# Prints the latest forwarder config with this source added. Args: the project of the source's subscription.
+config_with_source() {
+  local current
+  current=$(read_forwarder_config) || return 1
+  forwarder_config "$current" "add|${SOURCE_ID}|$1|${SUB_NAME}|${INGESTING_HOST}|${SOURCE_TOKEN}"
+}
+
+# Prints the region the log forwarder runs in, or nothing if there is none.
+forwarder_region() {
+  local out run_api
+  run_api=$(enabled_api "$FWD_PROJECT" run.googleapis.com) || return 1
+  [ -n "$run_api" ] || return 0  # No Cloud Run, so no forwarder.
+  for _ in 1 2; do
+    lookup "the Cloud Run worker pools in $FWD_PROJECT" gcloud run worker-pools list --project="$FWD_PROJECT" \
+      --filter="metadata.name=$FORWARDER_NAME" --format='value(metadata.labels."cloud.googleapis.com/location")' \
+      2> /dev/null && return 0
+    sleep 5
+  done
+  lookup "the Cloud Run worker pools in $FWD_PROJECT" gcloud run worker-pools list --project="$FWD_PROJECT" \
+    --filter="metadata.name=$FORWARDER_NAME" --format='value(metadata.labels."cloud.googleapis.com/location")'
+}
+
+# Stores a new config version and deploys a revision that reads exactly that version: a revision that restarts
+# keeps its own config, even after a later version. Args: region, encoded config.
+deploy_forwarder() {
+  local version
+  version=$(printf '%s' "$2" | gcloud secrets versions add "$CONFIG_SECRET" --project="$FWD_PROJECT" --data-file=- \
+    --format='value(name)')
+  local deploy=(gcloud run worker-pools deploy "$FORWARDER_NAME"
+    --image="$VECTOR_IMAGE"
+    --region="$1" --project="$FWD_PROJECT"
+    --service-account="$VECTOR_SA_EMAIL"
+    --instances=1 --cpu=1 --memory=512Mi
+    --set-secrets="BETTERSTACK_VECTOR_CONFIG=${CONFIG_SECRET}:${version##*/}"
+    --command=sh
+    --args="-c,${VECTOR_START}"
+    --quiet)
+  # In a project where the Cloud Run API was just turned on, the first deploys fail with an internal error.
+  for _ in 1 2 3 4; do
+    "${deploy[@]}" && return 0
+    echo "  Deploy failed. Retrying in 30 seconds..."
+    sleep 30
+  done
+  "${deploy[@]}"
 }
 
 print_regions() {
@@ -130,6 +320,8 @@ while [ $# -gt 0 ]; do
     --project) PROJECT="$2"; shift 2 ;;
     --org-id=*) ORG_ID="${1#*=}"; shift ;;
     --org-id) ORG_ID="$2"; shift 2 ;;
+    --forwarder-project=*) FORWARDER_PROJECT="${1#*=}"; shift ;;
+    --forwarder-project) FORWARDER_PROJECT="$2"; shift 2 ;;
     --source-token=*) SOURCE_TOKEN="${1#*=}"; shift ;;
     --source-token) SOURCE_TOKEN="$2"; shift 2 ;;
     --ingesting-host=*) INGESTING_HOST="${1#*=}"; shift ;;
@@ -156,16 +348,17 @@ if [ -z "$REGION" ]; then
   exit 1
 fi
 
+FWD_PROJECT="${FORWARDER_PROJECT:-${PROJECT:-}}"
 SA_EMAIL="betterstack-integration@${PROJECT:-unknown}.iam.gserviceaccount.com"
 SOURCE_ID="${INGESTING_HOST:+${INGESTING_HOST%%.*}}"
 SINK_NAME="${SOURCE_ID:+betterstack-logs-sink-${SOURCE_ID}}"
 TOPIC_NAME="${SOURCE_ID:+betterstack-logs-${SOURCE_ID}}"
 TOPIC_DEADLETTER="${SOURCE_ID:+betterstack-logs-deadletter-${SOURCE_ID}}"
 SUB_NAME="${SOURCE_ID:+betterstack-logs-pull-${SOURCE_ID}}"
-FORWARDER_NAME="${SOURCE_ID:+betterstack-logs-${SOURCE_ID}}"
-CONFIG_SECRET="${SOURCE_ID:+betterstack-logs-vector-${SOURCE_ID}}"
-VECTOR_SA_EMAIL="betterstack-vector@${PROJECT:-unknown}.iam.gserviceaccount.com"
-# Before Vector, a Dataflow job forwarded the logs. Setup drains it and teardown removes it.
+VECTOR_SA_EMAIL="betterstack-vector@${FWD_PROJECT:-unknown}.iam.gserviceaccount.com"
+# Before Vector, a Dataflow job named betterstack-logs-<source>-<time> forwarded the logs.
+# Setup drains it and teardown removes it.
+LEGACY_JOB_PREFIX="${SOURCE_ID:+betterstack-logs-${SOURCE_ID}-}"
 LEGACY_DATAFLOW_SA_EMAIL="betterstack-dataflow@${PROJECT:-unknown}.iam.gserviceaccount.com"
 
 ROLES=(
@@ -180,9 +373,15 @@ ROLES=(
 
 if [ -n "$ORG_ID" ]; then
   MODE="org"
+  SINK_SCOPE=(--organization="$ORG_ID")
 else
   MODE="project"
+  SINK_SCOPE=(--project="${PROJECT:-unknown}")
 fi
+
+TEARDOWN_CMD="./setup.sh --teardown --project=${PROJECT:-} --region=$REGION --ingesting-host=${INGESTING_HOST:-}"
+[ -n "$ORG_ID" ] && TEARDOWN_CMD="$TEARDOWN_CMD --org-id=$ORG_ID"
+[ "$FWD_PROJECT" != "${PROJECT:-}" ] && TEARDOWN_CMD="$TEARDOWN_CMD --forwarder-project=$FWD_PROJECT"
 
 # --- Teardown ---
 if [ "$TEARDOWN" = true ]; then
@@ -194,10 +393,12 @@ if [ "$TEARDOWN" = true ]; then
     exit 1
   fi
 
-  echo "This will remove all Better Stack integration resources:"
-  echo "  Project: $PROJECT"
-  echo "  Mode:    $MODE"
-  [ -n "$ORG_ID" ] && echo "  Org:     $ORG_ID"
+  echo "This will remove source $SOURCE_ID from Better Stack's GCP integration:"
+  echo "  Project:           $PROJECT"
+  echo "  Mode:              $MODE"
+  [ -n "$ORG_ID" ] && echo "  Org:               $ORG_ID"
+  echo "  Forwarder project: $FWD_PROJECT"
+  echo "Resources other sources still use stay."
   echo ""
   read -p "Are you sure? (y/N) " -n 1 -r
   echo ""
@@ -205,108 +406,110 @@ if [ "$TEARDOWN" = true ]; then
 
   LEGACY_DATAFLOW_ROLES=(roles/dataflow.worker roles/storage.objectAdmin roles/pubsub.subscriber roles/pubsub.viewer)
   ERRORS=0
+  warn() {
+    echo "  WARNING: $1"
+    ERRORS=$((ERRORS + 1))
+  }
+
+  # Read everything first: a lookup that fails stops the teardown before it removes anything.
+  CURRENT_CONFIG=$(read_forwarder_config)
+  CURRENT_DESTINATION=$(sink_destination)
+  # The source's topic and subscription are where the forwarder config says, else where its sink sends logs.
+  TOPIC_PROJECT=$(config_source_project "$CURRENT_CONFIG")
+  [ -n "$TOPIC_PROJECT" ] ||
+    TOPIC_PROJECT=$(sed -n 's|^pubsub.googleapis.com/projects/\([^/]*\)/topics/.*|\1|p' <<< "$CURRENT_DESTINATION")
+  [ -n "$TOPIC_PROJECT" ] || TOPIC_PROJECT=$FWD_PROJECT
+  READER=$(subscription_reader "$TOPIC_PROJECT")
+  if [ -n "$READER" ] && [ "$READER" != "$FWD_PROJECT" ]; then
+    echo "Error: the log forwarder in $READER reads source $SOURCE_ID's logs, not the one in $FWD_PROJECT."
+    echo "Run the teardown again with --forwarder-project=$READER. Nothing was changed."
+    exit 1
+  fi
+  JOBS=$(legacy_jobs)
 
   echo ""
-  echo "Deleting log forwarder..."
-  if gcloud run worker-pools describe "$FORWARDER_NAME" --region="$REGION" --project="$PROJECT" > /dev/null 2>&1; then
-    if ! gcloud run worker-pools delete "$FORWARDER_NAME" --region="$REGION" --project="$PROJECT" --quiet 2>&1; then
-      echo "  WARNING: Failed to delete Cloud Run worker pool $FORWARDER_NAME"
-      ERRORS=$((ERRORS + 1))
-    fi
-  else
-    echo "  No worker pool $FORWARDER_NAME found in $REGION"
-  fi
-  if gcloud secrets describe "$CONFIG_SECRET" --project="$PROJECT" > /dev/null 2>&1; then
-    if ! gcloud secrets delete "$CONFIG_SECRET" --project="$PROJECT" --quiet 2>&1; then
-      echo "  WARNING: Failed to delete secret $CONFIG_SECRET"
-      ERRORS=$((ERRORS + 1))
-    fi
-  fi
-
-  echo "Cancelling legacy Dataflow job..."
-  JOB_IDS=$(gcloud dataflow jobs list --region="$REGION" --project="$PROJECT" \
-    --filter="name~^${FORWARDER_NAME}- AND NOT state:(JOB_STATE_CANCELLED OR JOB_STATE_DONE OR JOB_STATE_FAILED OR JOB_STATE_DRAINED)" \
-    --format='value(JOB_ID)' 2>/dev/null || true)
-  if [ -n "$JOB_IDS" ]; then
-    while IFS= read -r JOB_ID; do
-      echo "  Cancelling $JOB_ID in $REGION..."
-      if ! gcloud dataflow jobs cancel "$JOB_ID" --region="$REGION" --project="$PROJECT" 2>&1; then
-        echo "  WARNING: Failed to cancel Dataflow job $JOB_ID"
-        ERRORS=$((ERRORS + 1))
+  echo "Removing source $SOURCE_ID from the log forwarder..."
+  if [ -n "$CURRENT_CONFIG" ]; then
+    NEW_CONFIG=$(forwarder_config "$CURRENT_CONFIG" "remove|${SOURCE_ID}")
+    FORWARDER_REGION=$(forwarder_region)
+    if [ -n "$NEW_CONFIG" ]; then
+      deploy_forwarder "${FORWARDER_REGION:-$REGION}" "$NEW_CONFIG" > /dev/null 2>&1 ||
+        warn "Failed to redeploy the log forwarder without $SOURCE_ID"
+      echo "  The forwarder keeps running for its other sources."
+    else
+      echo "  $SOURCE_ID was the forwarder's last source. Deleting the forwarder..."
+      if [ -n "$FORWARDER_REGION" ]; then
+        gcloud run worker-pools delete "$FORWARDER_NAME" --region="$FORWARDER_REGION" --project="$FWD_PROJECT" --quiet 2>&1 ||
+          warn "Failed to delete Cloud Run worker pool $FORWARDER_NAME"
       fi
-    done <<< "$JOB_IDS"
-  else
-    echo "  No active Dataflow jobs found in $REGION"
-  fi
-
-  echo "Deleting Pub/Sub subscription..."
-  if ! gcloud pubsub subscriptions delete "$SUB_NAME" --project="$PROJECT" --quiet 2>&1; then
-    echo "  WARNING: Failed to delete Pub/Sub subscription"
-    ERRORS=$((ERRORS + 1))
-  fi
-
-  echo "Deleting Pub/Sub topics..."
-  for topic in "$TOPIC_NAME" "$TOPIC_DEADLETTER"; do
-    if ! gcloud pubsub topics delete "$topic" --project="$PROJECT" --quiet 2>&1; then
-      echo "  WARNING: Failed to delete Pub/Sub topic $topic"
-      ERRORS=$((ERRORS + 1))
+      gcloud secrets delete "$CONFIG_SECRET" --project="$FWD_PROJECT" --quiet 2>&1 || warn "Failed to delete secret $CONFIG_SECRET"
+      if gcloud iam service-accounts describe "$VECTOR_SA_EMAIL" --project="$FWD_PROJECT" > /dev/null 2>&1; then
+        gcloud iam service-accounts delete "$VECTOR_SA_EMAIL" --project="$FWD_PROJECT" --quiet 2>&1 ||
+          warn "Failed to delete service account $VECTOR_SA_EMAIL"
+      fi
     fi
+  else
+    echo "  No log forwarder config in $FWD_PROJECT"
+  fi
+
+  echo "Cancelling legacy Dataflow jobs..."
+  if [ -n "$JOBS" ]; then
+    while read -r JOB_ID JOB_REGION; do
+      echo "  Cancelling $JOB_ID in $JOB_REGION..."
+      gcloud dataflow jobs cancel "$JOB_ID" --region="$JOB_REGION" --project="$PROJECT" 2>&1 ||
+        warn "Failed to cancel Dataflow job $JOB_ID"
+    done <<< "$JOBS"
+  else
+    echo "  No active Dataflow jobs found"
+  fi
+
+  echo "Deleting Pub/Sub subscription in $TOPIC_PROJECT..."
+  gcloud pubsub subscriptions delete "$SUB_NAME" --project="$TOPIC_PROJECT" --quiet 2>&1 ||
+    warn "Failed to delete Pub/Sub subscription"
+
+  echo "Deleting Pub/Sub topics in $TOPIC_PROJECT..."
+  for topic in "$TOPIC_NAME" "$TOPIC_DEADLETTER"; do
+    gcloud pubsub topics delete "$topic" --project="$TOPIC_PROJECT" --quiet 2>&1 ||
+      warn "Failed to delete Pub/Sub topic $topic"
   done
 
   echo "Deleting log sink..."
-  if [ "$MODE" = "org" ]; then
-    if ! gcloud logging sinks delete "$SINK_NAME" --organization="$ORG_ID" --quiet 2>&1; then
-      echo "  WARNING: Failed to delete org log sink"
-      ERRORS=$((ERRORS + 1))
-    fi
+  gcloud logging sinks delete "$SINK_NAME" "${SINK_SCOPE[@]}" --quiet 2>&1 || warn "Failed to delete $MODE log sink"
+
+  # The service accounts, IAM roles and WIF pool below serve every source set up for this project or org.
+  OTHER_SINKS=$(gcloud logging sinks list "${SINK_SCOPE[@]}" --filter="name:betterstack-logs-sink-" \
+    --format='value(name)' 2>/dev/null | grep -c . || true)
+  if [ "$OTHER_SINKS" -gt 0 ]; then
+    echo "Keeping the integration service account, IAM roles and WIF pool: $OTHER_SINKS other source(s) use them."
   else
-    if ! gcloud logging sinks delete "$SINK_NAME" --project="$PROJECT" --quiet 2>&1; then
-      echo "  WARNING: Failed to delete project log sink"
-      ERRORS=$((ERRORS + 1))
-    fi
-  fi
+    echo "Deleting WIF pool (cascades providers)..."
+    gcloud iam workload-identity-pools delete betterstack-pool \
+      --location=global --project="$PROJECT" --quiet 2>&1 || warn "Failed to delete WIF pool"
 
-  echo "Deleting WIF pool (cascades providers)..."
-  if ! gcloud iam workload-identity-pools delete betterstack-pool \
-    --location=global --project="$PROJECT" --quiet 2>&1; then
-    echo "  WARNING: Failed to delete WIF pool"
-    ERRORS=$((ERRORS + 1))
-  fi
-
-  echo "Removing IAM bindings..."
-  if [ "$MODE" = "org" ]; then
+    echo "Removing IAM bindings..."
     for role in "${ROLES[@]}"; do
-      gcloud organizations remove-iam-policy-binding "$ORG_ID" \
-        --member="serviceAccount:${SA_EMAIL}" \
-        --role="$role" --quiet > /dev/null 2>&1 || true
-    done
-  else
-    for role in "${ROLES[@]}"; do
-      gcloud projects remove-iam-policy-binding "$PROJECT" \
-        --member="serviceAccount:${SA_EMAIL}" \
-        --role="$role" --quiet > /dev/null 2>&1 || true
-    done
-  fi
-  for role in "${LEGACY_DATAFLOW_ROLES[@]}"; do
-    gcloud projects remove-iam-policy-binding "$PROJECT" \
-      --member="serviceAccount:${LEGACY_DATAFLOW_SA_EMAIL}" \
-      --role="$role" --quiet > /dev/null 2>&1 || true
-  done
-  echo "  IAM bindings removed."
-
-  echo "Deleting service accounts..."
-  if ! gcloud iam service-accounts delete "$SA_EMAIL" --project="$PROJECT" --quiet 2>&1; then
-    echo "  WARNING: Failed to delete service account $SA_EMAIL"
-    ERRORS=$((ERRORS + 1))
-  fi
-  for sa in "$VECTOR_SA_EMAIL" "$LEGACY_DATAFLOW_SA_EMAIL"; do
-    if gcloud iam service-accounts describe "$sa" --project="$PROJECT" > /dev/null 2>&1; then
-      if ! gcloud iam service-accounts delete "$sa" --project="$PROJECT" --quiet 2>&1; then
-        echo "  WARNING: Failed to delete service account $sa"
-        ERRORS=$((ERRORS + 1))
+      if [ "$MODE" = "org" ]; then
+        gcloud organizations remove-iam-policy-binding "$ORG_ID" \
+          --member="serviceAccount:${SA_EMAIL}" --role="$role" --quiet > /dev/null 2>&1 || true
+      else
+        gcloud projects remove-iam-policy-binding "$PROJECT" \
+          --member="serviceAccount:${SA_EMAIL}" --role="$role" --quiet > /dev/null 2>&1 || true
       fi
-    fi
-  done
+    done
+    for role in "${LEGACY_DATAFLOW_ROLES[@]}"; do
+      gcloud projects remove-iam-policy-binding "$PROJECT" \
+        --member="serviceAccount:${LEGACY_DATAFLOW_SA_EMAIL}" --role="$role" --quiet > /dev/null 2>&1 || true
+    done
+    echo "  IAM bindings removed."
+
+    echo "Deleting service accounts..."
+    for sa in "$SA_EMAIL" "$LEGACY_DATAFLOW_SA_EMAIL"; do
+      if gcloud iam service-accounts describe "$sa" --project="$PROJECT" > /dev/null 2>&1; then
+        gcloud iam service-accounts delete "$sa" --project="$PROJECT" --quiet 2>&1 ||
+          warn "Failed to delete service account $sa"
+      fi
+    done
+  fi
 
   echo ""
   if [ "$ERRORS" -gt 0 ]; then
@@ -335,124 +538,120 @@ if [ ${#MISSING[@]} -gt 0 ]; then
   exit 1
 fi
 
-SA_EMAIL="betterstack-integration@${PROJECT}.iam.gserviceaccount.com"
-
 echo "Better Stack GCP Integration Setup"
 echo "==================================="
 echo ""
-echo "  Project:         $PROJECT"
-echo "  Mode:            $MODE"
-[ -n "$ORG_ID" ] && echo "  Organization:    $ORG_ID"
-echo "  Region:          $REGION"
-echo "  Ingesting host:  $INGESTING_HOST"
-echo "  Better Stack SA: $BETTERSTACK_SA"
+echo "  Project:           $PROJECT"
+echo "  Mode:              $MODE"
+[ -n "$ORG_ID" ] && echo "  Organization:      $ORG_ID"
+[ "$SKIP_LOG_FORWARDING" = false ] && echo "  Forwarder project: $FWD_PROJECT"
+echo "  Region:            $REGION"
+echo "  Ingesting host:    $INGESTING_HOST"
+echo "  Better Stack SA:   $BETTERSTACK_SA"
 echo ""
 
-# --- Step 0: Pre-flight permission checks ---
+# --- Step 0: Pre-flight checks ---
 echo "Checking permissions..."
 
 TOKEN=$(gcloud auth print-access-token)
+OWNER_HINT="You likely need roles/owner on the project. roles/editor cannot change IAM policies."
 
-# Check project-level permissions
 PROJECT_PERMS=(
   iam.serviceAccounts.create
   iam.serviceAccounts.setIamPolicy
   serviceusage.services.enable
 )
+[ "$MODE" = "project" ] && PROJECT_PERMS+=(resourcemanager.projects.setIamPolicy)
+[ "$SKIP_LOG_FORWARDING" = false ] && [ "$MODE" = "project" ] && PROJECT_PERMS+=(logging.sinks.create)
 
-if [ "$SKIP_LOG_FORWARDING" = false ]; then
-  PROJECT_PERMS+=(
-    pubsub.topics.create
-    pubsub.subscriptions.create
-    logging.sinks.create
-    pubsub.subscriptions.setIamPolicy
-    run.workerpools.create
-    secretmanager.secrets.create
-    secretmanager.secrets.setIamPolicy
-    iam.serviceAccounts.actAs
-  )
-fi
+FORWARDER_PERMS=(
+  serviceusage.services.enable
+  iam.serviceAccounts.create
+  iam.serviceAccounts.actAs
+  pubsub.topics.create
+  pubsub.topics.setIamPolicy
+  pubsub.subscriptions.create
+  pubsub.subscriptions.setIamPolicy
+  run.workerpools.create
+  secretmanager.secrets.create
+  secretmanager.secrets.setIamPolicy
+)
 
-# In project mode, also need project-level IAM binding permission
-if [ "$MODE" = "project" ]; then
-  PROJECT_PERMS+=(resourcemanager.projects.setIamPolicy)
-fi
-
-PERMS_JSON=$(printf '"%s",' "${PROJECT_PERMS[@]}" | sed 's/,$//')
-RESULT=$(curl -s -X POST \
-  -H "Authorization: Bearer $TOKEN" \
-  -H "Content-Type: application/json" \
-  -d "{\"permissions\":[$PERMS_JSON]}" \
-  "https://cloudresourcemanager.googleapis.com/v1/projects/${PROJECT}:testIamPermissions")
-
-GRANTED=$(echo "$RESULT" | python3 -c "import sys,json; perms=json.load(sys.stdin).get('permissions',[]); [print(p) for p in perms]" 2>/dev/null || true)
-
-PROJECT_MISSING=()
-for perm in "${PROJECT_PERMS[@]}"; do
-  if ! echo "$GRANTED" | grep -q "^${perm}$"; then
-    PROJECT_MISSING+=("$perm")
+if [ "$SKIP_LOG_FORWARDING" = false ] && [ "$FWD_PROJECT" = "$PROJECT" ]; then
+  require_permissions "projects/$PROJECT" "$OWNER_HINT" "${PROJECT_PERMS[@]}" "${FORWARDER_PERMS[@]}"
+else
+  require_permissions "projects/$PROJECT" "$OWNER_HINT" "${PROJECT_PERMS[@]}"
+  if [ "$SKIP_LOG_FORWARDING" = false ]; then
+    require_permissions "projects/$FWD_PROJECT" "You likely need roles/owner on the forwarder project." "${FORWARDER_PERMS[@]}"
   fi
-done
-
-if [ ${#PROJECT_MISSING[@]} -gt 0 ]; then
-  echo ""
-  echo "Error: Missing project-level permissions on '$PROJECT':"
-  for perm in "${PROJECT_MISSING[@]}"; do
-    echo "  - $perm"
-  done
-  echo ""
-  echo "You likely need roles/owner on the project. roles/editor cannot change IAM policies."
-  exit 1
 fi
 
-# Check org-level permissions (only in org mode)
 if [ "$MODE" = "org" ]; then
   ORG_PERMS=(resourcemanager.organizations.setIamPolicy)
-  if [ "$SKIP_LOG_FORWARDING" = false ]; then
-    ORG_PERMS+=(logging.sinks.create)
-  fi
-
-  ORG_PERMS_JSON=$(printf '"%s",' "${ORG_PERMS[@]}" | sed 's/,$//')
-  ORG_RESULT=$(curl -s -X POST \
-    -H "Authorization: Bearer $TOKEN" \
-    -H "Content-Type: application/json" \
-    -d "{\"permissions\":[$ORG_PERMS_JSON]}" \
-    "https://cloudresourcemanager.googleapis.com/v1/organizations/${ORG_ID}:testIamPermissions")
-
-  ORG_GRANTED=$(echo "$ORG_RESULT" | python3 -c "import sys,json; perms=json.load(sys.stdin).get('permissions',[]); [print(p) for p in perms]" 2>/dev/null || true)
-
-  ORG_MISSING=()
-  for perm in "${ORG_PERMS[@]}"; do
-    if ! echo "$ORG_GRANTED" | grep -q "^${perm}$"; then
-      ORG_MISSING+=("$perm")
-    fi
-  done
-
-  if [ ${#ORG_MISSING[@]} -gt 0 ]; then
-    echo ""
-    echo "Error: Missing organization-level permissions on org '$ORG_ID':"
-    for perm in "${ORG_MISSING[@]}"; do
-      echo "  - $perm"
-    done
-    echo ""
-    echo "You likely need roles/resourcemanager.organizationAdmin on the organization."
-    exit 1
-  fi
+  [ "$SKIP_LOG_FORWARDING" = false ] && ORG_PERMS+=(logging.sinks.create)
+  require_permissions "organizations/$ORG_ID" "You likely need roles/resourcemanager.organizationAdmin and roles/logging.configWriter on the organization." "${ORG_PERMS[@]}"
 fi
 
 echo "  All permissions verified."
+
+if [ "$SKIP_LOG_FORWARDING" = false ]; then
+  # A source set up before keeps its topic and subscription, wherever they are: the forwarder reads them there, so
+  # no log is lost in the switch. A source another forwarder reads moves only through teardown.
+  TOPIC_PROJECT=$FWD_PROJECT
+  CURRENT_DESTINATION=$(sink_destination)
+  if [ -n "$CURRENT_DESTINATION" ]; then
+    TOPIC_PROJECT=$(sed -n "s|^pubsub.googleapis.com/projects/\([^/]*\)/topics/${TOPIC_NAME}\$|\1|p" <<< "$CURRENT_DESTINATION")
+    if [ -z "$TOPIC_PROJECT" ]; then
+      echo ""
+      echo "Error: the log sink $SINK_NAME sends logs to $CURRENT_DESTINATION, not to a Better Stack topic."
+      echo "Delete the sink, then run this setup again. Nothing was changed."
+      exit 1
+    fi
+    READER=$(subscription_reader "$TOPIC_PROJECT")
+    if [ -n "$READER" ] && [ "$READER" != "$FWD_PROJECT" ]; then
+      OLD_TEARDOWN="./setup.sh --teardown --project=$PROJECT --region=$REGION --ingesting-host=$INGESTING_HOST"
+      [ -n "$ORG_ID" ] && OLD_TEARDOWN="$OLD_TEARDOWN --org-id=$ORG_ID"
+      [ "$READER" != "$PROJECT" ] && OLD_TEARDOWN="$OLD_TEARDOWN --forwarder-project=$READER"
+      echo ""
+      echo "Error: the log forwarder in $READER already forwards source $SOURCE_ID."
+      echo "To move it to $FWD_PROJECT, remove it first, then run this setup again:"
+      echo "  $OLD_TEARDOWN"
+      echo "Logs written between the two runs are not forwarded. Nothing was changed."
+      exit 1
+    fi
+    if [ "$TOPIC_PROJECT" != "$FWD_PROJECT" ]; then
+      require_permissions "projects/$TOPIC_PROJECT" "The source's subscription is in $TOPIC_PROJECT. $OWNER_HINT" \
+        pubsub.topics.setIamPolicy pubsub.subscriptions.setIamPolicy
+    fi
+  fi
+  DESTINATION="pubsub.googleapis.com/projects/${TOPIC_PROJECT}/topics/${TOPIC_NAME}"
+  LEGACY_JOBS=$(legacy_jobs)
+  # Build the config before any change: a config that can't be read or is too large stops setup here.
+  config_with_source "$TOPIC_PROJECT" > /dev/null
+
+  # One forwarder per forwarder project: a second one in another region would double the cost.
+  FORWARDER_REGION=$(forwarder_region)
+  if [ -n "$FORWARDER_REGION" ] && [ "$FORWARDER_REGION" != "$REGION" ]; then
+    echo ""
+    echo "Error: the log forwarder in $FWD_PROJECT runs in $FORWARDER_REGION. Run again with --region=$FORWARDER_REGION."
+    exit 1
+  fi
+fi
 echo ""
 
 # --- Step 1: Enable APIs ---
 echo "Step 1: Enabling APIs..."
 
 APIS=(serviceusage iam logging monitoring compute cloudasset iamcredentials)
-if [ "$SKIP_LOG_FORWARDING" = false ]; then
-  APIS+=(pubsub run secretmanager)
-fi
+FORWARDER_APIS=(serviceusage iam pubsub run secretmanager)
 for api in "${APIS[@]}"; do
   gcloud services enable "${api}.googleapis.com" --project="$PROJECT" --quiet
 done
+if [ "$SKIP_LOG_FORWARDING" = false ]; then
+  for api in "${FORWARDER_APIS[@]}"; do
+    gcloud services enable "${api}.googleapis.com" --project="$FWD_PROJECT" --quiet
+  done
+fi
 
 echo "  APIs enabled."
 echo ""
@@ -466,29 +665,26 @@ gcloud iam service-accounts create betterstack-integration \
   --display-name="Better Stack Integration" 2>/dev/null || true
 
 if [ "$SKIP_LOG_FORWARDING" = false ]; then
-  # Log forwarder SA: gets access only to its subscription and its config secret (Step 6)
+  # Log forwarder SA: gets access only to the subscriptions and the config secret it reads (Step 6)
   gcloud iam service-accounts create betterstack-vector \
-    --project="$PROJECT" \
+    --project="$FWD_PROJECT" \
     --display-name="Better Stack Vector log forwarder" 2>/dev/null || true
 
   echo "  Log forwarder SA: $VECTOR_SA_EMAIL"
 fi
 
-if [ "$MODE" = "org" ]; then
-  for role in "${ROLES[@]}"; do
+for role in "${ROLES[@]}"; do
+  if [ "$MODE" = "org" ]; then
     bind_with_retry gcloud organizations add-iam-policy-binding "$ORG_ID" \
       --member="serviceAccount:${SA_EMAIL}" \
       --role="$role" --condition=None --quiet
-  done
-  echo "  Org-level roles granted."
-else
-  for role in "${ROLES[@]}"; do
+  else
     bind_with_retry gcloud projects add-iam-policy-binding "$PROJECT" \
       --member="serviceAccount:${SA_EMAIL}" \
       --role="$role" --condition=None --quiet
-  done
-  echo "  Project-level roles granted."
-fi
+  fi
+done
+echo "  Roles granted at $MODE level."
 
 echo "  Service account: $SA_EMAIL"
 echo ""
@@ -539,13 +735,13 @@ echo ""
 
 if [ "$SKIP_LOG_FORWARDING" = false ]; then
   # --- Step 4: Pub/Sub resources ---
-  echo "Step 4: Creating Pub/Sub resources..."
+  echo "Step 4: Creating Pub/Sub resources in $TOPIC_PROJECT..."
 
-  gcloud pubsub topics create "$TOPIC_NAME" --project="$PROJECT" 2>/dev/null || true
+  gcloud pubsub topics create "$TOPIC_NAME" --project="$TOPIC_PROJECT" 2>/dev/null || true
   gcloud pubsub subscriptions create "$SUB_NAME" \
-    --topic="$TOPIC_NAME" --project="$PROJECT" \
+    --topic="$TOPIC_NAME" --project="$TOPIC_PROJECT" \
     --ack-deadline=60 2>/dev/null || true
-  gcloud pubsub topics create "$TOPIC_DEADLETTER" --project="$PROJECT" 2>/dev/null || true
+  gcloud pubsub topics create "$TOPIC_DEADLETTER" --project="$TOPIC_PROJECT" 2>/dev/null || true
 
   echo "  Topic: $TOPIC_NAME"
   echo "  Subscription: $SUB_NAME"
@@ -556,47 +752,38 @@ if [ "$SKIP_LOG_FORWARDING" = false ]; then
   echo "Step 5: Creating log sink ($MODE mode)..."
 
   SINK_EXCLUSION_FILTER='resource.type="dataflow_step" AND resource.labels.job_name=~"^betterstack-logs-"'
+  SINK_CREATE_ARGS=("${SINK_SCOPE[@]}")
+  [ "$MODE" = "org" ] && SINK_CREATE_ARGS+=(--include-children)
+
+  gcloud logging sinks create "$SINK_NAME" "$DESTINATION" "${SINK_CREATE_ARGS[@]}" \
+    --exclusion="name=exclude-betterstack-dataflow,filter=${SINK_EXCLUSION_FILTER}" \
+    --quiet 2>/dev/null || true
+  WRITER=$(gcloud logging sinks describe "$SINK_NAME" "${SINK_SCOPE[@]}" --format='value(writerIdentity)')
 
   if [ "$MODE" = "org" ]; then
-    gcloud logging sinks create "$SINK_NAME" \
-      "pubsub.googleapis.com/projects/${PROJECT}/topics/${TOPIC_NAME}" \
-      --organization="$ORG_ID" --include-children \
-      --exclusion="name=exclude-betterstack-dataflow,filter=${SINK_EXCLUSION_FILTER}" \
-      --quiet 2>/dev/null || true
-
-    WRITER=$(gcloud logging sinks describe "$SINK_NAME" \
-      --organization="$ORG_ID" --format='value(writerIdentity)')
-
     echo "  Sink: $SINK_NAME (org-level, all projects)"
   else
-    gcloud logging sinks create "$SINK_NAME" \
-      "pubsub.googleapis.com/projects/${PROJECT}/topics/${TOPIC_NAME}" \
-      --project="$PROJECT" \
-      --exclusion="name=exclude-betterstack-dataflow,filter=${SINK_EXCLUSION_FILTER}" \
-      --quiet 2>/dev/null || true
-
-    WRITER=$(gcloud logging sinks describe "$SINK_NAME" \
-      --project="$PROJECT" --format='value(writerIdentity)')
-
     echo "  Sink: $SINK_NAME (project-level)"
   fi
   # Keeps the forwarder's own logs out of the sink. Added separately so sinks made before Vector get it too.
   FORWARDER_EXCLUSION_FILTER='resource.type="cloud_run_worker_pool" AND resource.labels.worker_pool_name=~"^betterstack-logs-"'
-  if [ "$MODE" = "org" ]; then
-    SINK_SCOPE=(--organization="$ORG_ID")
-  else
-    SINK_SCOPE=(--project="$PROJECT")
+  if [[ "$(gcloud logging sinks describe "$SINK_NAME" "${SINK_SCOPE[@]}" --format='value(exclusions[].name)')" != \
+    *exclude-betterstack-vector* ]]; then
+    gcloud logging sinks update "$SINK_NAME" "${SINK_SCOPE[@]}" \
+      --add-exclusion="name=exclude-betterstack-vector,filter=${FORWARDER_EXCLUSION_FILTER}" --quiet > /dev/null ||
+      EXCLUSION_FAILED=true
   fi
-  gcloud logging sinks update "$SINK_NAME" "${SINK_SCOPE[@]}" \
-    --add-exclusion="name=exclude-betterstack-vector,filter=${FORWARDER_EXCLUSION_FILTER}" \
-    --quiet > /dev/null 2>&1 || true
-  echo "  Exclusion: logs of the betterstack-logs-* forwarders"
+  if [ "${EXCLUSION_FAILED:-}" = true ]; then
+    echo "  WARNING: Failed to add the exclusion. Until it's added, the forwarder's own logs reach Better Stack."
+  else
+    echo "  Exclusion: logs of the betterstack-logs-* forwarders"
+  fi
 
   # The logging service account may take a moment to propagate after sink creation
   for i in 1 2 3 4 5; do
     if gcloud pubsub topics add-iam-policy-binding "$TOPIC_NAME" \
       --member="$WRITER" --role=roles/pubsub.publisher \
-      --project="$PROJECT" --quiet > /dev/null 2>&1; then
+      --project="$TOPIC_PROJECT" --quiet > /dev/null 2>&1; then
       break
     fi
     echo "  Waiting for logging service account to propagate (attempt $i/5)..."
@@ -607,44 +794,37 @@ if [ "$SKIP_LOG_FORWARDING" = false ]; then
   echo ""
 
   # --- Step 6: Log forwarder ---
-  echo "Step 6: Deploying the log forwarder (Vector on Cloud Run)..."
+  echo "Step 6: Adding the source to the log forwarder (Vector on Cloud Run) in $FWD_PROJECT..."
 
   bind_with_retry gcloud pubsub subscriptions add-iam-policy-binding "$SUB_NAME" \
     --member="serviceAccount:${VECTOR_SA_EMAIL}" --role=roles/pubsub.subscriber \
-    --project="$PROJECT" --quiet
+    --project="$TOPIC_PROJECT" --quiet
 
-  # The config holds the source token, so it goes to Secret Manager, not to an environment variable.
+  # The config holds the source tokens, so it goes to Secret Manager, not to an environment variable.
   # Stored in $REGION only: orgs with a resource location policy refuse automatic replication.
-  if ! gcloud secrets describe "$CONFIG_SECRET" --project="$PROJECT" > /dev/null 2>&1; then
-    gcloud secrets create "$CONFIG_SECRET" --project="$PROJECT" \
+  if ! gcloud secrets describe "$CONFIG_SECRET" --project="$FWD_PROJECT" > /dev/null 2>&1; then
+    gcloud secrets create "$CONFIG_SECRET" --project="$FWD_PROJECT" \
       --replication-policy=user-managed --locations="$REGION" --quiet > /dev/null
   fi
-  vector_config "${SOURCE_ID}|${PROJECT}|${SUB_NAME}|${INGESTING_HOST}|${SOURCE_TOKEN}" |
-    gcloud secrets versions add "$CONFIG_SECRET" --project="$PROJECT" --data-file=- > /dev/null
   bind_with_retry gcloud secrets add-iam-policy-binding "$CONFIG_SECRET" \
     --member="serviceAccount:${VECTOR_SA_EMAIL}" --role=roles/secretmanager.secretAccessor \
-    --project="$PROJECT" --quiet
+    --project="$FWD_PROJECT" --quiet
 
-  gcloud run worker-pools deploy "$FORWARDER_NAME" \
-    --image="$VECTOR_IMAGE" \
-    --region="$REGION" --project="$PROJECT" \
-    --service-account="$VECTOR_SA_EMAIL" \
-    --instances=1 --cpu=1 --memory=512Mi \
-    --set-secrets="BETTERSTACK_VECTOR_CONFIG=${CONFIG_SECRET}:latest" \
-    --command=sh \
-    --args="-c,${VECTOR_START}" \
-    --quiet
+  # Read the config again right before the deploy, so a source another setup added since the checks stays.
+  NEW_CONFIG=$(config_with_source "$TOPIC_PROJECT")
+  # Until the new revision starts, the current one keeps forwarding.
+  deploy_forwarder "$REGION" "$NEW_CONFIG"
 
   echo "  Worker pool: $FORWARDER_NAME ($REGION)"
 
   # Drain, not cancel: Dataflow then sends what it already took from the subscription.
-  LEGACY_JOBS=$(gcloud dataflow jobs list --region="$REGION" --project="$PROJECT" \
-    --status=active --filter="name~^${FORWARDER_NAME}-" --format='value(JOB_ID)' 2>/dev/null || true)
-  for JOB_ID in $LEGACY_JOBS; do
-    echo "  Draining legacy Dataflow job $JOB_ID..."
-    gcloud dataflow jobs drain "$JOB_ID" --region="$REGION" --project="$PROJECT" > /dev/null ||
-      echo "  WARNING: Failed to drain Dataflow job $JOB_ID. Drain it in the Google Cloud console."
-  done
+  if [ -n "$LEGACY_JOBS" ]; then
+    while read -r JOB_ID JOB_REGION; do
+      echo "  Draining legacy Dataflow job $JOB_ID in $JOB_REGION..."
+      gcloud dataflow jobs drain "$JOB_ID" --region="$JOB_REGION" --project="$PROJECT" > /dev/null ||
+        echo "  WARNING: Failed to drain Dataflow job $JOB_ID. Drain it in the Google Cloud console."
+    done <<< "$LEGACY_JOBS"
+  fi
 
   echo ""
 else
@@ -666,7 +846,7 @@ if [ "$SKIP_LOG_FORWARDING" = false ]; then
   else
     echo "  Log sink:         $SINK_NAME (project-level)"
   fi
-  echo "  Log forwarder:    $FORWARDER_NAME (Cloud Run worker pool in $REGION)"
+  echo "  Log forwarder:    $FORWARDER_NAME (Cloud Run worker pool in $FWD_PROJECT, $REGION)"
 else
   echo "  Log forwarding:   skipped (--skip-log-forwarding)"
 fi
@@ -675,7 +855,5 @@ echo "Configure in Better Stack with:"
 echo "  Project ID:     $PROJECT"
 echo "  Project Number: $PROJECT_NUMBER"
 echo ""
-TEARDOWN_CMD="./setup.sh --teardown --project=$PROJECT --region=$REGION --ingesting-host=$INGESTING_HOST"
-[ -n "$ORG_ID" ] && TEARDOWN_CMD="$TEARDOWN_CMD --org-id=$ORG_ID"
-echo "To remove everything:"
+echo "To remove this source:"
 echo "  $TEARDOWN_CMD"
