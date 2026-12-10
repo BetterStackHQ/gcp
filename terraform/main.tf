@@ -113,6 +113,14 @@ resource "google_service_account_iam_member" "wif_impersonation" {
 # --- Pub/Sub (in the forwarder project) ---
 
 # Not turned off on destroy: the forwarder project may be shared with other sources.
+# Better Stack checks the connection through Cloud Resource Manager, which bills the call to this project.
+# Kept on at destroy: gcloud and Terraform use it too.
+resource "google_project_service" "resource_manager" {
+  project            = var.project_id
+  service            = "cloudresourcemanager.googleapis.com"
+  disable_on_destroy = false
+}
+
 resource "google_project_service" "forwarder_pubsub" {
   count              = local.forwarder_project == var.project_id ? 0 : 1
   project            = local.forwarder_project

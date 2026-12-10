@@ -642,7 +642,8 @@ echo ""
 # --- Step 1: Enable APIs ---
 echo "Step 1: Enabling APIs..."
 
-APIS=(serviceusage iam logging monitoring compute cloudasset iamcredentials)
+# Better Stack checks the connection through Cloud Resource Manager, which bills the call to this project.
+APIS=(serviceusage iam logging monitoring compute cloudasset iamcredentials cloudresourcemanager)
 FORWARDER_APIS=(serviceusage iam pubsub run secretmanager)
 for api in "${APIS[@]}"; do
   gcloud services enable "${api}.googleapis.com" --project="$PROJECT" --quiet
