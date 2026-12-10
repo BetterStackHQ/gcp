@@ -191,10 +191,26 @@ read_forwarder_config() {
   gcloud secrets versions access latest --secret="$CONFIG_SECRET" --project="$FWD_PROJECT"
 }
 
-# Prints the region the log forwarder runs in, or nothing if there is none.
+# Prints the region the log forwarder runs in, or nothing if there is none. Fails when Cloud Run can't be asked:
+# taking a failed lookup for "no forwarder" leaves one running after teardown, or starts a second one in setup.
 forwarder_region() {
-  gcloud run worker-pools list --project="$FWD_PROJECT" --filter="metadata.name=$FORWARDER_NAME" \
-    --format='value(metadata.labels."cloud.googleapis.com/location")' 2>/dev/null || true
+  local out run_api
+  if ! run_api=$(gcloud services list --project="$FWD_PROJECT" --enabled --filter='config.name=run.googleapis.com' \
+    --format='value(config.name)' 2>&1); then
+    echo "Error: can't list the APIs of $FWD_PROJECT: $run_api" >&2
+    return 1
+  fi
+  [ -n "$run_api" ] || return 0  # No Cloud Run, so no forwarder.
+  for _ in 1 2 3; do
+    if out=$(gcloud run worker-pools list --project="$FWD_PROJECT" --filter="metadata.name=$FORWARDER_NAME" \
+      --format='value(metadata.labels."cloud.googleapis.com/location")' 2>&1); then
+      printf '%s' "$out"
+      return 0
+    fi
+    sleep 5
+  done
+  echo "Error: can't list the Cloud Run worker pools in $FWD_PROJECT: $out" >&2
+  return 1
 }
 
 # Stores a new config version and deploys a revision that reads exactly that version: a revision that restarts
