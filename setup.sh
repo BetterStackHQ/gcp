@@ -493,7 +493,7 @@ fi
 if [ "$MODE" = "org" ]; then
   ORG_PERMS=(resourcemanager.organizations.setIamPolicy)
   [ "$SKIP_LOG_FORWARDING" = false ] && ORG_PERMS+=(logging.sinks.create)
-  require_permissions "organizations/$ORG_ID" "You likely need roles/resourcemanager.organizationAdmin on the organization." "${ORG_PERMS[@]}"
+  require_permissions "organizations/$ORG_ID" "You likely need roles/resourcemanager.organizationAdmin and roles/logging.configWriter on the organization." "${ORG_PERMS[@]}"
 fi
 
 echo "  All permissions verified."

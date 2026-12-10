@@ -123,7 +123,7 @@ Earlier versions forwarded logs with a Dataflow job, which costs much more. Run 
 The user running the setup needs:
 
 - **Project-level**: `roles/owner` on the GCP project. `roles/editor` isn't enough: it can't change IAM policies.
-- **Org-level** (only if deploying with `--org-id`): `roles/resourcemanager.organizationAdmin` on the organization
+- **Org-level** (only if deploying with `--org-id`): `roles/resourcemanager.organizationAdmin` and `roles/logging.configWriter` on the organization. Organization Administrator alone can't create the org-level log sink.
 
 ### Log Filter Management
 

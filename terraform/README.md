@@ -141,7 +141,7 @@ The module needs the `google` provider 6.37 or later.
 The user running `terraform apply` needs:
 
 - **Project-level**: `roles/owner` on the project. `roles/editor` isn't enough: it can't change IAM policies.
-- **Org-level** (only if `org_id` is set): `roles/resourcemanager.organizationAdmin`
+- **Org-level** (only if `org_id` is set): `roles/resourcemanager.organizationAdmin` and `roles/logging.configWriter`. Organization Administrator alone can't create the org-level log sink.
 
 ## Teardown
 
