@@ -259,6 +259,13 @@ legacy_jobs() {
     --filter="name~^${LEGACY_JOB_PREFIX}" --format='value(id,location)'
 }
 
+# Prints the latest forwarder config with this source added. Args: the project of the source's subscription.
+config_with_source() {
+  local current
+  current=$(read_forwarder_config) || return 1
+  forwarder_config "$current" "add|${SOURCE_ID}|$1|${SUB_NAME}|${INGESTING_HOST}|${SOURCE_TOKEN}"
+}
+
 # Prints the region the log forwarder runs in, or nothing if there is none.
 forwarder_region() {
   local out run_api
@@ -619,9 +626,8 @@ if [ "$SKIP_LOG_FORWARDING" = false ]; then
   fi
   DESTINATION="pubsub.googleapis.com/projects/${TOPIC_PROJECT}/topics/${TOPIC_NAME}"
   LEGACY_JOBS=$(legacy_jobs)
-  # Read and build the config before any change: a config that can't be read or is too large stops setup here.
-  CURRENT_CONFIG=$(read_forwarder_config)
-  NEW_CONFIG=$(forwarder_config "$CURRENT_CONFIG" "add|${SOURCE_ID}|${TOPIC_PROJECT}|${SUB_NAME}|${INGESTING_HOST}|${SOURCE_TOKEN}")
+  # Build the config before any change: a config that can't be read or is too large stops setup here.
+  config_with_source "$TOPIC_PROJECT" > /dev/null
 
   # One forwarder per forwarder project: a second one in another region would double the cost.
   FORWARDER_REGION=$(forwarder_region)
@@ -761,10 +767,17 @@ if [ "$SKIP_LOG_FORWARDING" = false ]; then
   fi
   # Keeps the forwarder's own logs out of the sink. Added separately so sinks made before Vector get it too.
   FORWARDER_EXCLUSION_FILTER='resource.type="cloud_run_worker_pool" AND resource.labels.worker_pool_name=~"^betterstack-logs-"'
-  gcloud logging sinks update "$SINK_NAME" "${SINK_SCOPE[@]}" \
-    --add-exclusion="name=exclude-betterstack-vector,filter=${FORWARDER_EXCLUSION_FILTER}" \
-    --quiet > /dev/null 2>&1 || true
-  echo "  Exclusion: logs of the betterstack-logs-* forwarders"
+  if [[ "$(gcloud logging sinks describe "$SINK_NAME" "${SINK_SCOPE[@]}" --format='value(exclusions[].name)')" != \
+    *exclude-betterstack-vector* ]]; then
+    gcloud logging sinks update "$SINK_NAME" "${SINK_SCOPE[@]}" \
+      --add-exclusion="name=exclude-betterstack-vector,filter=${FORWARDER_EXCLUSION_FILTER}" --quiet > /dev/null ||
+      EXCLUSION_FAILED=true
+  fi
+  if [ "${EXCLUSION_FAILED:-}" = true ]; then
+    echo "  WARNING: Failed to add the exclusion. Until it's added, the forwarder's own logs reach Better Stack."
+  else
+    echo "  Exclusion: logs of the betterstack-logs-* forwarders"
+  fi
 
   # The logging service account may take a moment to propagate after sink creation
   for i in 1 2 3 4 5; do
@@ -797,6 +810,8 @@ if [ "$SKIP_LOG_FORWARDING" = false ]; then
     --member="serviceAccount:${VECTOR_SA_EMAIL}" --role=roles/secretmanager.secretAccessor \
     --project="$FWD_PROJECT" --quiet
 
+  # Read the config again right before the deploy, so a source another setup added since the checks stays.
+  NEW_CONFIG=$(config_with_source "$TOPIC_PROJECT")
   # Until the new revision starts, the current one keeps forwarding.
   deploy_forwarder "$REGION" "$NEW_CONFIG"
 
