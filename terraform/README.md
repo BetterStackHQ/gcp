@@ -25,7 +25,7 @@ Two modes:
 ```hcl
 # Org mode (all projects):
 module "betterstack" {
-  source        = "github.com/BetterStackHQ/gcp//terraform?ref=v2.0.0"
+  source        = "github.com/BetterStackHQ/gcp//terraform?ref=v2.0.1"
   project_id    = "my-project"
   org_id        = "123456789"
   source_token  = "<source-token>"
@@ -34,7 +34,7 @@ module "betterstack" {
 
 # Project mode (single project only):
 module "betterstack" {
-  source        = "github.com/BetterStackHQ/gcp//terraform?ref=v2.0.0"
+  source        = "github.com/BetterStackHQ/gcp//terraform?ref=v2.0.1"
   project_id    = "my-project"
   source_token  = "<source-token>"
   ingesting_host = "<ingesting-host>"
@@ -87,7 +87,7 @@ forwarder, put the topics and the forwarder in a central project, and create the
 
 ```hcl
 module "project_a" {
-  source               = "github.com/BetterStackHQ/gcp//terraform?ref=v2.0.0"
+  source               = "github.com/BetterStackHQ/gcp//terraform?ref=v2.0.1"
   project_id           = "project-a"
   forwarder_project_id = "central-project"
   create_forwarder     = false
@@ -96,7 +96,7 @@ module "project_a" {
 }
 
 module "project_b" {
-  source               = "github.com/BetterStackHQ/gcp//terraform?ref=v2.0.0"
+  source               = "github.com/BetterStackHQ/gcp//terraform?ref=v2.0.1"
   project_id           = "project-b"
   forwarder_project_id = "central-project"
   create_forwarder     = false
@@ -105,7 +105,7 @@ module "project_b" {
 }
 
 module "forwarder" {
-  source     = "github.com/BetterStackHQ/gcp//terraform/modules/forwarder?ref=v2.0.0"
+  source     = "github.com/BetterStackHQ/gcp//terraform/modules/forwarder?ref=v2.0.1"
   project_id = "central-project"
   region     = "europe-west1"
   forwards   = merge(module.project_a.forward, module.project_b.forward)

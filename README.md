@@ -99,7 +99,7 @@ See the [Terraform module README](terraform/README.md) for full usage and variab
 
 ```hcl
 module "betterstack" {
-  source         = "github.com/BetterStackHQ/gcp//terraform?ref=v2.0.0"
+  source         = "github.com/BetterStackHQ/gcp//terraform?ref=v2.0.1"
   project_id     = "my-project"
   org_id         = "123456789"
   source_token   = var.source_token
