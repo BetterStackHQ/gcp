@@ -77,7 +77,9 @@ Each project keeps its log sink, which writes to a topic in the central project.
 
 The forwarder runs in one region. A later run with another `--region` stops and names the forwarder's region.
 
-To move a source that is already set up to another forwarder project, remove it with `--teardown` first. The script stops with the exact command if you try to move it directly. Logs written between the two runs are not forwarded.
+A source set up with Dataflow joins a central forwarder without a gap: run the script with `--forwarder-project`, and the forwarder reads the source's existing subscription where it is.
+
+To move a source from one forwarder to another, remove it with `--teardown` first. The script stops with the exact command if you try to move it directly. Logs written between the two runs are not forwarded.
 
 #### Teardown
 
@@ -97,13 +99,15 @@ See the [Terraform module README](terraform/README.md) for full usage and variab
 
 ```hcl
 module "betterstack" {
-  source         = "github.com/BetterStackHQ/gcp//terraform"
+  source         = "github.com/BetterStackHQ/gcp//terraform?ref=v2.0.0"
   project_id     = "my-project"
   org_id         = "123456789"
   source_token   = var.source_token
   ingesting_host = var.ingesting_host
 }
 ```
+
+Pin the module to a release with `?ref=`, so a new release changes nothing until you choose it. `v1.0.0` is the last release that forwards logs with Dataflow.
 
 ### What Gets Created
 
@@ -116,7 +120,11 @@ module "betterstack" {
 
 ### Upgrading from Dataflow
 
-Earlier versions forwarded logs with a Dataflow job, which costs much more. Run the setup script again with the same arguments. It deploys the Vector forwarder and then drains the Dataflow job in the same region, so no logs are lost. The `betterstack-dataflow` service account stays until you run the teardown.
+Earlier versions forwarded logs with a Dataflow job, which costs much more. Run the setup script again with the same arguments, or add `--forwarder-project` to use a central forwarder. It deploys the Vector forwarder, which reads the existing subscription, and then drains the Dataflow job, in whichever region it runs. No logs are lost. The `betterstack-dataflow` service account stays until you run the teardown.
+
+### Alerting on a stopped forwarder
+
+If the forwarder stops, logs wait in Pub/Sub, and Better Stack can't tell. To find out, add a Cloud Monitoring alert on `pubsub.googleapis.com/subscription/oldest_unacked_message_age` for the `betterstack-logs-pull-*` subscriptions, for example when it's over 10 minutes. Logs that wait longer than 7 days expire.
 
 ### Prerequisites
 

@@ -25,7 +25,7 @@ Two modes:
 ```hcl
 # Org mode (all projects):
 module "betterstack" {
-  source        = "github.com/BetterStackHQ/gcp//terraform"
+  source        = "github.com/BetterStackHQ/gcp//terraform?ref=v2.0.0"
   project_id    = "my-project"
   org_id        = "123456789"
   source_token  = "<source-token>"
@@ -34,12 +34,15 @@ module "betterstack" {
 
 # Project mode (single project only):
 module "betterstack" {
-  source        = "github.com/BetterStackHQ/gcp//terraform"
+  source        = "github.com/BetterStackHQ/gcp//terraform?ref=v2.0.0"
   project_id    = "my-project"
   source_token  = "<source-token>"
   ingesting_host = "<ingesting-host>"
 }
 ```
+
+Pin the module to a release with `?ref=`, so a new release changes nothing until you choose it. `v1.0.0` is the
+last release that forwards logs with Dataflow.
 
 ## Connecting the source with Terraform
 
@@ -84,7 +87,7 @@ forwarder, put the topics and the forwarder in a central project, and create the
 
 ```hcl
 module "project_a" {
-  source               = "github.com/BetterStackHQ/gcp//terraform"
+  source               = "github.com/BetterStackHQ/gcp//terraform?ref=v2.0.0"
   project_id           = "project-a"
   forwarder_project_id = "central-project"
   create_forwarder     = false
@@ -93,7 +96,7 @@ module "project_a" {
 }
 
 module "project_b" {
-  source               = "github.com/BetterStackHQ/gcp//terraform"
+  source               = "github.com/BetterStackHQ/gcp//terraform?ref=v2.0.0"
   project_id           = "project-b"
   forwarder_project_id = "central-project"
   create_forwarder     = false
@@ -102,7 +105,7 @@ module "project_b" {
 }
 
 module "forwarder" {
-  source     = "github.com/BetterStackHQ/gcp//terraform/modules/forwarder"
+  source     = "github.com/BetterStackHQ/gcp//terraform/modules/forwarder?ref=v2.0.0"
   project_id = "central-project"
   region     = "europe-west1"
   forwards   = merge(module.project_a.forward, module.project_b.forward)
