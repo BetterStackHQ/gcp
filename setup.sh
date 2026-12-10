@@ -181,36 +181,97 @@ require_permissions() {
   fi
 }
 
-# Prints the log forwarder's current config, or nothing if it has none yet. Fails on any other error: treating an
-# unreadable config as empty would drop every other source from the forwarder.
-read_forwarder_config() {
-  if [ -z "$(gcloud secrets versions list "$CONFIG_SECRET" --project="$FWD_PROJECT" --filter='state=ENABLED' \
-    --limit=1 --format='value(name)' 2>/dev/null)" ]; then
+# The lookups below print nothing when what they look for doesn't exist, and fail on any other error: a failed
+# lookup taken for "nothing there" drops sources from the forwarder, or deletes what other sources still use.
+
+# Runs a gcloud command and prints its output, without the warnings gcloud prints on stderr. On failure, prints the
+# error and fails. Args: what the command reads, then the command.
+lookup() {
+  local what=$1 out err
+  shift
+  err=$(mktemp)
+  # No stdin: gcloud fails instead of asking, for example, whether to enable an API.
+  if out=$("$@" 2> "$err" < /dev/null); then
+    rm -f "$err"
+    printf '%s' "$out"
     return 0
   fi
-  gcloud secrets versions access latest --secret="$CONFIG_SECRET" --project="$FWD_PROJECT"
+  echo "Error: can't read $what: $(cat "$err")" >&2
+  rm -f "$err"
+  return 1
 }
 
-# Prints the region the log forwarder runs in, or nothing if there is none. Fails when Cloud Run can't be asked:
-# taking a failed lookup for "no forwarder" leaves one running after teardown, or starts a second one in setup.
+# Prints the API's name if it is enabled in the project, or nothing. Args: project, API.
+enabled_api() {
+  lookup "the APIs of $1" gcloud services list --project="$1" --enabled --filter="config.name=$2" \
+    --format='value(config.name)'
+}
+
+# Prints the log forwarder's current config, or nothing if it has none yet.
+read_forwarder_config() {
+  local out
+  out=$(enabled_api "$FWD_PROJECT" secretmanager.googleapis.com) || return 1
+  [ -n "$out" ] || return 0
+  out=$(lookup "the secrets of $FWD_PROJECT" gcloud secrets list --project="$FWD_PROJECT" \
+    --filter="name~/${CONFIG_SECRET}\$" --format='value(name)') || return 1
+  [ -n "$out" ] || return 0
+  out=$(lookup "the versions of $CONFIG_SECRET" gcloud secrets versions list "$CONFIG_SECRET" --project="$FWD_PROJECT" \
+    --filter='state=ENABLED' --limit=1 --format='value(name)') || return 1
+  [ -n "$out" ] || return 0
+  lookup "$CONFIG_SECRET" gcloud secrets versions access latest --secret="$CONFIG_SECRET" --project="$FWD_PROJECT"
+}
+
+# Prints the project of the source's subscription in the forwarder config, or nothing. Args: the config.
+config_source_project() {
+  python3 -c 'import base64, gzip, json, sys
+config = json.loads(gzip.decompress(base64.b64decode(sys.argv[1]))) if sys.argv[1].strip() else {}
+print(config.get("sources", {}).get("pubsub_" + sys.argv[2], {}).get("project", ""))' "$1" "$SOURCE_ID"
+}
+
+# Prints the destination of the source's log sink, or nothing if there is no sink.
+sink_destination() {
+  lookup "the log sinks" gcloud logging sinks list "${SINK_SCOPE[@]}" --filter="name=$SINK_NAME" \
+    --format='value(destination)'
+}
+
+# Prints the project whose log forwarder reads the source's subscription, or nothing. The forwarder's service account
+# is the subscription's only Vector subscriber, so this tells which forwarder owns the source. Args: subscription project.
+subscription_reader() {
+  local out
+  out=$(enabled_api "$1" pubsub.googleapis.com) || return 1
+  [ -n "$out" ] || return 0
+  out=$(lookup "the Pub/Sub subscriptions of $1" gcloud pubsub subscriptions list --project="$1" \
+    --filter="name~/${SUB_NAME}\$" --format='value(name)') || return 1
+  [ -n "$out" ] || return 0
+  out=$(lookup "who reads $SUB_NAME in $1" gcloud pubsub subscriptions get-iam-policy "$SUB_NAME" --project="$1" \
+    --flatten='bindings[].members' --filter='bindings.role=roles/pubsub.subscriber' \
+    --format='value(bindings.members)') || return 1
+  sed -n 's/^serviceAccount:betterstack-vector@\([^.]*\)\.iam\.gserviceaccount\.com$/\1/p' <<< "$out" | head -n 1
+}
+
+# Prints "job_id region" for each active legacy Dataflow job of the source, in any region. If a region is down, its
+# jobs are missing: they keep running, and the next setup or teardown drains them.
+legacy_jobs() {
+  local out
+  out=$(enabled_api "$PROJECT" dataflow.googleapis.com) || return 1
+  [ -n "$out" ] || return 0
+  lookup "the Dataflow jobs of $PROJECT" gcloud dataflow jobs list --project="$PROJECT" --status=active \
+    --filter="name~^${LEGACY_JOB_PREFIX}" --format='value(id,location)'
+}
+
+# Prints the region the log forwarder runs in, or nothing if there is none.
 forwarder_region() {
   local out run_api
-  if ! run_api=$(gcloud services list --project="$FWD_PROJECT" --enabled --filter='config.name=run.googleapis.com' \
-    --format='value(config.name)' 2>&1); then
-    echo "Error: can't list the APIs of $FWD_PROJECT: $run_api" >&2
-    return 1
-  fi
+  run_api=$(enabled_api "$FWD_PROJECT" run.googleapis.com) || return 1
   [ -n "$run_api" ] || return 0  # No Cloud Run, so no forwarder.
-  for _ in 1 2 3; do
-    if out=$(gcloud run worker-pools list --project="$FWD_PROJECT" --filter="metadata.name=$FORWARDER_NAME" \
-      --format='value(metadata.labels."cloud.googleapis.com/location")' 2>&1); then
-      printf '%s' "$out"
-      return 0
-    fi
+  for _ in 1 2; do
+    lookup "the Cloud Run worker pools in $FWD_PROJECT" gcloud run worker-pools list --project="$FWD_PROJECT" \
+      --filter="metadata.name=$FORWARDER_NAME" --format='value(metadata.labels."cloud.googleapis.com/location")' \
+      2> /dev/null && return 0
     sleep 5
   done
-  echo "Error: can't list the Cloud Run worker pools in $FWD_PROJECT: $out" >&2
-  return 1
+  lookup "the Cloud Run worker pools in $FWD_PROJECT" gcloud run worker-pools list --project="$FWD_PROJECT" \
+    --filter="metadata.name=$FORWARDER_NAME" --format='value(metadata.labels."cloud.googleapis.com/location")'
 }
 
 # Stores a new config version and deploys a revision that reads exactly that version: a revision that restarts
@@ -343,10 +404,25 @@ if [ "$TEARDOWN" = true ]; then
     ERRORS=$((ERRORS + 1))
   }
 
+  # Read everything first: a lookup that fails stops the teardown before it removes anything.
+  CURRENT_CONFIG=$(read_forwarder_config)
+  CURRENT_DESTINATION=$(sink_destination)
+  # The source's topic and subscription are where the forwarder config says, else where its sink sends logs.
+  TOPIC_PROJECT=$(config_source_project "$CURRENT_CONFIG")
+  [ -n "$TOPIC_PROJECT" ] ||
+    TOPIC_PROJECT=$(sed -n 's|^pubsub.googleapis.com/projects/\([^/]*\)/topics/.*|\1|p' <<< "$CURRENT_DESTINATION")
+  [ -n "$TOPIC_PROJECT" ] || TOPIC_PROJECT=$FWD_PROJECT
+  READER=$(subscription_reader "$TOPIC_PROJECT")
+  if [ -n "$READER" ] && [ "$READER" != "$FWD_PROJECT" ]; then
+    echo "Error: the log forwarder in $READER reads source $SOURCE_ID's logs, not the one in $FWD_PROJECT."
+    echo "Run the teardown again with --forwarder-project=$READER. Nothing was changed."
+    exit 1
+  fi
+  JOBS=$(legacy_jobs)
+
   echo ""
   echo "Removing source $SOURCE_ID from the log forwarder..."
-  if gcloud secrets describe "$CONFIG_SECRET" --project="$FWD_PROJECT" > /dev/null 2>&1; then
-    CURRENT_CONFIG=$(read_forwarder_config)
+  if [ -n "$CURRENT_CONFIG" ]; then
     NEW_CONFIG=$(forwarder_config "$CURRENT_CONFIG" "remove|${SOURCE_ID}")
     FORWARDER_REGION=$(forwarder_region)
     if [ -n "$NEW_CONFIG" ]; then
@@ -369,27 +445,24 @@ if [ "$TEARDOWN" = true ]; then
     echo "  No log forwarder config in $FWD_PROJECT"
   fi
 
-  echo "Cancelling legacy Dataflow job..."
-  JOB_IDS=$(gcloud dataflow jobs list --region="$REGION" --project="$PROJECT" \
-    --filter="name~^${LEGACY_JOB_PREFIX} AND NOT state:(JOB_STATE_CANCELLED OR JOB_STATE_DONE OR JOB_STATE_FAILED OR JOB_STATE_DRAINED)" \
-    --format='value(JOB_ID)' 2>/dev/null || true)
-  if [ -n "$JOB_IDS" ]; then
-    while IFS= read -r JOB_ID; do
-      echo "  Cancelling $JOB_ID in $REGION..."
-      gcloud dataflow jobs cancel "$JOB_ID" --region="$REGION" --project="$PROJECT" 2>&1 ||
+  echo "Cancelling legacy Dataflow jobs..."
+  if [ -n "$JOBS" ]; then
+    while read -r JOB_ID JOB_REGION; do
+      echo "  Cancelling $JOB_ID in $JOB_REGION..."
+      gcloud dataflow jobs cancel "$JOB_ID" --region="$JOB_REGION" --project="$PROJECT" 2>&1 ||
         warn "Failed to cancel Dataflow job $JOB_ID"
-    done <<< "$JOB_IDS"
+    done <<< "$JOBS"
   else
-    echo "  No active Dataflow jobs found in $REGION"
+    echo "  No active Dataflow jobs found"
   fi
 
-  echo "Deleting Pub/Sub subscription..."
-  gcloud pubsub subscriptions delete "$SUB_NAME" --project="$FWD_PROJECT" --quiet 2>&1 ||
+  echo "Deleting Pub/Sub subscription in $TOPIC_PROJECT..."
+  gcloud pubsub subscriptions delete "$SUB_NAME" --project="$TOPIC_PROJECT" --quiet 2>&1 ||
     warn "Failed to delete Pub/Sub subscription"
 
-  echo "Deleting Pub/Sub topics..."
+  echo "Deleting Pub/Sub topics in $TOPIC_PROJECT..."
   for topic in "$TOPIC_NAME" "$TOPIC_DEADLETTER"; do
-    gcloud pubsub topics delete "$topic" --project="$FWD_PROJECT" --quiet 2>&1 ||
+    gcloud pubsub topics delete "$topic" --project="$TOPIC_PROJECT" --quiet 2>&1 ||
       warn "Failed to delete Pub/Sub topic $topic"
   done
 
@@ -515,21 +588,40 @@ fi
 echo "  All permissions verified."
 
 if [ "$SKIP_LOG_FORWARDING" = false ]; then
-  # A source moves between forwarder projects only through teardown: its old subscription may still hold logs.
-  DESTINATION="pubsub.googleapis.com/projects/${FWD_PROJECT}/topics/${TOPIC_NAME}"
-  CURRENT_DESTINATION=$(gcloud logging sinks describe "$SINK_NAME" "${SINK_SCOPE[@]}" --format='value(destination)' 2>/dev/null || true)
-  if [ -n "$CURRENT_DESTINATION" ] && [ "$CURRENT_DESTINATION" != "$DESTINATION" ]; then
-    OLD_FWD_PROJECT=$(echo "$CURRENT_DESTINATION" | sed -n 's|^pubsub.googleapis.com/projects/\([^/]*\)/topics/.*|\1|p')
-    OLD_TEARDOWN="./setup.sh --teardown --project=$PROJECT --region=$REGION --ingesting-host=$INGESTING_HOST"
-    [ -n "$ORG_ID" ] && OLD_TEARDOWN="$OLD_TEARDOWN --org-id=$ORG_ID"
-    [ -n "$OLD_FWD_PROJECT" ] && [ "$OLD_FWD_PROJECT" != "$PROJECT" ] && OLD_TEARDOWN="$OLD_TEARDOWN --forwarder-project=$OLD_FWD_PROJECT"
-    echo ""
-    echo "Error: source $SOURCE_ID already forwards its logs to $CURRENT_DESTINATION."
-    echo "To move it to $FWD_PROJECT, remove it first, then run this setup again:"
-    echo "  $OLD_TEARDOWN"
-    echo "Logs written between the two runs are not forwarded."
-    exit 1
+  # A source set up before keeps its topic and subscription, wherever they are: the forwarder reads them there, so
+  # no log is lost in the switch. A source another forwarder reads moves only through teardown.
+  TOPIC_PROJECT=$FWD_PROJECT
+  CURRENT_DESTINATION=$(sink_destination)
+  if [ -n "$CURRENT_DESTINATION" ]; then
+    TOPIC_PROJECT=$(sed -n "s|^pubsub.googleapis.com/projects/\([^/]*\)/topics/${TOPIC_NAME}\$|\1|p" <<< "$CURRENT_DESTINATION")
+    if [ -z "$TOPIC_PROJECT" ]; then
+      echo ""
+      echo "Error: the log sink $SINK_NAME sends logs to $CURRENT_DESTINATION, not to a Better Stack topic."
+      echo "Delete the sink, then run this setup again. Nothing was changed."
+      exit 1
+    fi
+    READER=$(subscription_reader "$TOPIC_PROJECT")
+    if [ -n "$READER" ] && [ "$READER" != "$FWD_PROJECT" ]; then
+      OLD_TEARDOWN="./setup.sh --teardown --project=$PROJECT --region=$REGION --ingesting-host=$INGESTING_HOST"
+      [ -n "$ORG_ID" ] && OLD_TEARDOWN="$OLD_TEARDOWN --org-id=$ORG_ID"
+      [ "$READER" != "$PROJECT" ] && OLD_TEARDOWN="$OLD_TEARDOWN --forwarder-project=$READER"
+      echo ""
+      echo "Error: the log forwarder in $READER already forwards source $SOURCE_ID."
+      echo "To move it to $FWD_PROJECT, remove it first, then run this setup again:"
+      echo "  $OLD_TEARDOWN"
+      echo "Logs written between the two runs are not forwarded. Nothing was changed."
+      exit 1
+    fi
+    if [ "$TOPIC_PROJECT" != "$FWD_PROJECT" ]; then
+      require_permissions "projects/$TOPIC_PROJECT" "The source's subscription is in $TOPIC_PROJECT. $OWNER_HINT" \
+        pubsub.topics.setIamPolicy pubsub.subscriptions.setIamPolicy
+    fi
   fi
+  DESTINATION="pubsub.googleapis.com/projects/${TOPIC_PROJECT}/topics/${TOPIC_NAME}"
+  LEGACY_JOBS=$(legacy_jobs)
+  # Read and build the config before any change: a config that can't be read or is too large stops setup here.
+  CURRENT_CONFIG=$(read_forwarder_config)
+  NEW_CONFIG=$(forwarder_config "$CURRENT_CONFIG" "add|${SOURCE_ID}|${TOPIC_PROJECT}|${SUB_NAME}|${INGESTING_HOST}|${SOURCE_TOKEN}")
 
   # One forwarder per forwarder project: a second one in another region would double the cost.
   FORWARDER_REGION=$(forwarder_region)
@@ -637,13 +729,13 @@ echo ""
 
 if [ "$SKIP_LOG_FORWARDING" = false ]; then
   # --- Step 4: Pub/Sub resources ---
-  echo "Step 4: Creating Pub/Sub resources in $FWD_PROJECT..."
+  echo "Step 4: Creating Pub/Sub resources in $TOPIC_PROJECT..."
 
-  gcloud pubsub topics create "$TOPIC_NAME" --project="$FWD_PROJECT" 2>/dev/null || true
+  gcloud pubsub topics create "$TOPIC_NAME" --project="$TOPIC_PROJECT" 2>/dev/null || true
   gcloud pubsub subscriptions create "$SUB_NAME" \
-    --topic="$TOPIC_NAME" --project="$FWD_PROJECT" \
+    --topic="$TOPIC_NAME" --project="$TOPIC_PROJECT" \
     --ack-deadline=60 2>/dev/null || true
-  gcloud pubsub topics create "$TOPIC_DEADLETTER" --project="$FWD_PROJECT" 2>/dev/null || true
+  gcloud pubsub topics create "$TOPIC_DEADLETTER" --project="$TOPIC_PROJECT" 2>/dev/null || true
 
   echo "  Topic: $TOPIC_NAME"
   echo "  Subscription: $SUB_NAME"
@@ -678,7 +770,7 @@ if [ "$SKIP_LOG_FORWARDING" = false ]; then
   for i in 1 2 3 4 5; do
     if gcloud pubsub topics add-iam-policy-binding "$TOPIC_NAME" \
       --member="$WRITER" --role=roles/pubsub.publisher \
-      --project="$FWD_PROJECT" --quiet > /dev/null 2>&1; then
+      --project="$TOPIC_PROJECT" --quiet > /dev/null 2>&1; then
       break
     fi
     echo "  Waiting for logging service account to propagate (attempt $i/5)..."
@@ -693,7 +785,7 @@ if [ "$SKIP_LOG_FORWARDING" = false ]; then
 
   bind_with_retry gcloud pubsub subscriptions add-iam-policy-binding "$SUB_NAME" \
     --member="serviceAccount:${VECTOR_SA_EMAIL}" --role=roles/pubsub.subscriber \
-    --project="$FWD_PROJECT" --quiet
+    --project="$TOPIC_PROJECT" --quiet
 
   # The config holds the source tokens, so it goes to Secret Manager, not to an environment variable.
   # Stored in $REGION only: orgs with a resource location policy refuse automatic replication.
@@ -701,8 +793,6 @@ if [ "$SKIP_LOG_FORWARDING" = false ]; then
     gcloud secrets create "$CONFIG_SECRET" --project="$FWD_PROJECT" \
       --replication-policy=user-managed --locations="$REGION" --quiet > /dev/null
   fi
-  CURRENT_CONFIG=$(read_forwarder_config)
-  NEW_CONFIG=$(forwarder_config "$CURRENT_CONFIG" "add|${SOURCE_ID}|${FWD_PROJECT}|${SUB_NAME}|${INGESTING_HOST}|${SOURCE_TOKEN}")
   bind_with_retry gcloud secrets add-iam-policy-binding "$CONFIG_SECRET" \
     --member="serviceAccount:${VECTOR_SA_EMAIL}" --role=roles/secretmanager.secretAccessor \
     --project="$FWD_PROJECT" --quiet
@@ -713,13 +803,13 @@ if [ "$SKIP_LOG_FORWARDING" = false ]; then
   echo "  Worker pool: $FORWARDER_NAME ($REGION)"
 
   # Drain, not cancel: Dataflow then sends what it already took from the subscription.
-  LEGACY_JOBS=$(gcloud dataflow jobs list --region="$REGION" --project="$PROJECT" \
-    --status=active --filter="name~^${LEGACY_JOB_PREFIX}" --format='value(JOB_ID)' 2>/dev/null || true)
-  for JOB_ID in $LEGACY_JOBS; do
-    echo "  Draining legacy Dataflow job $JOB_ID..."
-    gcloud dataflow jobs drain "$JOB_ID" --region="$REGION" --project="$PROJECT" > /dev/null ||
-      echo "  WARNING: Failed to drain Dataflow job $JOB_ID. Drain it in the Google Cloud console."
-  done
+  if [ -n "$LEGACY_JOBS" ]; then
+    while read -r JOB_ID JOB_REGION; do
+      echo "  Draining legacy Dataflow job $JOB_ID in $JOB_REGION..."
+      gcloud dataflow jobs drain "$JOB_ID" --region="$JOB_REGION" --project="$PROJECT" > /dev/null ||
+        echo "  WARNING: Failed to drain Dataflow job $JOB_ID. Drain it in the Google Cloud console."
+    done <<< "$LEGACY_JOBS"
+  fi
 
   echo ""
 else
